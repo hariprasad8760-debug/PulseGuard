@@ -12,19 +12,44 @@ export default function SecurityIndicator({
   analysisState = 'inconclusive'
 }) {
   const getConfig = () => {
-    if (analysisState === 'analyzing') {
-      return {
-        label: 'Analyzing...',
-        icon: <Loader2 className="w-3.5 h-3.5 animate-spin" />,
-        className: 'bg-blue-50 text-blue-700 border-blue-200'
-      };
-    }
-
     if (analysisState === 'unavailable') {
       return {
         label: 'AI Offline',
         icon: <XCircle className="w-3.5 h-3.5" />,
         className: 'bg-rose-50 text-rose-700 border-rose-200'
+      };
+    }
+
+    if (analysisResult?.risk_level && analysisResult.risk_level !== 'INCONCLUSIVE') {
+      switch (analysisResult.risk_level) {
+        case 'LOW RISK':
+          return {
+            label: 'Low Risk · Active',
+            icon: <CheckCircle className="w-3.5 h-3.5" />,
+            className: 'bg-emerald-50 text-emerald-700 border-emerald-200'
+          };
+        case 'MEDIUM RISK':
+          return {
+            label: 'Medium Risk · Review',
+            icon: <AlertTriangle className="w-3.5 h-3.5" />,
+            className: 'bg-amber-50 text-amber-700 border-amber-200'
+          };
+        case 'HIGH RISK':
+          return {
+            label: 'High Risk · Review',
+            icon: <XCircle className="w-3.5 h-3.5" />,
+            className: 'bg-rose-50 text-rose-700 border-rose-200'
+          };
+        default:
+          break;
+      }
+    }
+
+    if (analysisState === 'analyzing' && !faceData) {
+      return {
+        label: 'Analyzing...',
+        icon: <Loader2 className="w-3.5 h-3.5 animate-spin" />,
+        className: 'bg-blue-50 text-blue-700 border-blue-200'
       };
     }
 

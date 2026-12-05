@@ -15,12 +15,14 @@ def test_status_endpoint():
     assert data["backend"]["available"] is True
     assert "modules" in data
     modules = data["modules"]
-    # In Step 3, face_detection is active and rppg is ready/uninitialized
+    # In Step 6, all core AI detection and unified risk assessment modules are ready
     assert modules["face_detection"] in ("active", "initializing")
     assert modules["rppg"] in ("ready", "uninitialized", "active")
-    assert modules["deepfake_detection"] == "not_implemented"
-    assert modules["temporal_analysis"] == "not_implemented"
-    assert modules["risk_assessment"] == "not_implemented"
+    assert modules["deepfake_detection"] in ("ready", "uninitialized", "missing_weights", "error")
+    assert modules["temporal_analysis"] in ("ready", "active", "not_implemented")
+    assert modules["lip_analysis"] in ("ready", "not_implemented")
+    assert modules["eye_gaze"] in ("ready", "not_implemented")
+    assert modules["risk_assessment"] in ("ready", "not_implemented")
 
 
 def test_analyze_endpoint_returns_503_not_ready():

@@ -1,19 +1,19 @@
 import React, { useState } from 'react';
-import { 
-  Shield, 
-  Menu, 
-  X, 
-  Home, 
-  HelpCircle, 
-  Info, 
-  Settings, 
-  ChevronRight, 
-  Sun, 
+import {
+  Menu,
+  X,
+  Home,
+  HelpCircle,
+  Info,
+  Settings,
+  ChevronRight,
+  Sun,
   Moon,
   LogIn,
   LogOut,
   User
 } from 'lucide-react';
+import BrandLogo from './BrandLogo';
 
 const NAV_ITEMS = [
   { id: 'home',         label: 'Home',             icon: Home },
@@ -44,12 +44,10 @@ export default function Header({
         {/* Brand */}
         <button
           onClick={() => handleNav('home')}
-          className="flex items-center space-x-2.5 cursor-pointer select-none group"
+          className="flex items-center cursor-pointer select-none group focus:outline-none"
+          aria-label="PulseGuard Home"
         >
-          <div className="w-9 h-9 rounded-xl bg-deepsea-900 dark:bg-deepsea-800 flex items-center justify-center shadow-md shadow-deepsea-900/15 group-hover:bg-deepsea-800 transition-colors">
-            <Shield className="w-5 h-5 text-sky-400" />
-          </div>
-          <span className="font-bold text-xl text-deepsea-900 dark:text-white tracking-tight">PulseGuard AI</span>
+          <BrandLogo size="md" className="transition-transform duration-200 group-hover:scale-[1.02]" />
         </button>
 
         {/* Desktop Nav + Dark Mode Toggle + Auth Profile / Sign In */}

@@ -4,6 +4,31 @@ from app.schemas.status import StatusResponse, BackendInfo, ModuleStatus
 from app.schemas.analysis import AnalyzeRequest, AnalyzeNotReadyResponse
 from app.schemas.face import FaceDetectResponse, FaceDetectRequest, FaceItem, BoundingBox
 from app.schemas.rppg import RPPGAnalyzeRequest, RPPGAnalyzeResponse, RPPGFrameItem
+from app.schemas.deepfake import DeepfakeAnalyzeRequest, DeepfakeAnalyzeResponse
+from app.schemas.temporal import (
+    TemporalAnalyzeRequest,
+    TemporalAnalyzeResponse,
+    TemporalObservationInput,
+    TemporalResetRequest,
+)
+from app.schemas.lip import (
+    LipAnalyzeRequest,
+    LipAnalyzeResponse,
+    LipFrameInput,
+    AudioSampleInput,
+    LipResetRequest,
+)
+from app.schemas.gaze import (
+    GazeAnalyzeRequest,
+    GazeAnalyzeResponse,
+    GazeFrameInput,
+    GazeResetRequest,
+)
+from app.schemas.risk import (
+    RiskAssessRequest,
+    RiskAssessResponse,
+    RiskResetRequest,
+)
 
 __all__ = [
     "HealthResponse",
@@ -18,5 +43,23 @@ __all__ = [
     "BoundingBox",
     "RPPGAnalyzeRequest",
     "RPPGAnalyzeResponse",
-    "RPPGFrameItem"
+    "RPPGFrameItem",
+    "DeepfakeAnalyzeRequest",
+    "DeepfakeAnalyzeResponse",
+    "TemporalAnalyzeRequest",
+    "TemporalAnalyzeResponse",
+    "TemporalObservationInput",
+    "TemporalResetRequest",
+    "LipAnalyzeRequest",
+    "LipAnalyzeResponse",
+    "LipFrameInput",
+    "AudioSampleInput",
+    "LipResetRequest",
+    "GazeAnalyzeRequest",
+    "GazeAnalyzeResponse",
+    "GazeFrameInput",
+    "GazeResetRequest",
+    "RiskAssessRequest",
+    "RiskAssessResponse",
+    "RiskResetRequest"
 ]

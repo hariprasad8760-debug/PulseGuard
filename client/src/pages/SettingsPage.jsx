@@ -309,9 +309,9 @@ export default function SettingsPage({ theme = 'light', onToggleTheme }) {
                 className="mt-0.5 rounded border-slate-300 text-deepsea-800 focus:ring-deepsea-800"
               />
               <div>
-                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">Consent for AI Security Analysis (Future Modules)</p>
+                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">Consent for AI Security Analysis (Live Modules)</p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Allow local in-browser algorithms to inspect facial cues and temporal frames for manipulation indicators. No raw frames are stored externally.
+                  Allow active analysis of facial cues, deepfake indicators, lip-audio synchronization, eye gaze direction, and temporal frames during calls. No raw frames or audio recordings are stored.
                 </p>
               </div>
             </label>

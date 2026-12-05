@@ -44,16 +44,16 @@ export default function Footer({ onNavigate }) {
                 </button>
               </li>
               <li className="flex items-center space-x-1.5">
-                <span>Liveness Detection</span>
-                <span className="text-[10px] bg-deepsea-900/80 text-sky-400 px-1.5 py-0.5 rounded border border-deepsea-700/50 font-medium">Coming Soon</span>
+                <span>rPPG Pulse &amp; Deepfake CNN</span>
+                <span className="text-[10px] bg-emerald-950/90 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-800/60 font-medium">Active</span>
               </li>
               <li className="flex items-center space-x-1.5">
-                <span>Deepfake Analysis</span>
-                <span className="text-[10px] bg-deepsea-900/80 text-sky-400 px-1.5 py-0.5 rounded border border-deepsea-700/50 font-medium">Coming Soon</span>
+                <span>Lip Movement &amp; A/V Sync</span>
+                <span className="text-[10px] bg-emerald-950/90 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-800/60 font-medium">Active</span>
               </li>
               <li className="flex items-center space-x-1.5">
-                <span>rPPG Biometrics</span>
-                <span className="text-[10px] bg-deepsea-900/80 text-sky-400 px-1.5 py-0.5 rounded border border-deepsea-700/50 font-medium">Coming Soon</span>
+                <span>Eye Gaze &amp; Temporal Review</span>
+                <span className="text-[10px] bg-emerald-950/90 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-800/60 font-medium">Active</span>
               </li>
             </ul>
           </div>

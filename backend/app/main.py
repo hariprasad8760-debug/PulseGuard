@@ -21,6 +21,11 @@ logger = logging.getLogger("pulseguard.backend")
 
 from app.services.face_service import face_service
 from app.services.rppg_service import rppg_service
+from app.services.deepfake_service import deepfake_service
+from app.services.temporal_analysis_service import temporal_service
+from app.services.lip_analysis_service import lip_analysis_service
+from app.services.eye_gaze_service import eye_gaze_service
+from app.services.risk_assessment_service import risk_assessment_service
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -40,6 +45,21 @@ async def lifespan(app: FastAPI):
         rppg_service.initialize()
     except Exception as exc:
         logger.warning("PhysNet rPPG model deferred initialization: %s", exc)
+
+    # Initialize EfficientNet-B4 Deepfake Detection CNN
+    try:
+        deepfake_service.initialize()
+    except Exception as exc:
+        logger.warning("Deepfake CNN deferred initialization: %s", exc)
+
+    # Initialize Temporal, Lip, Eye Gaze & Unified Risk Assessment Services
+    try:
+        temporal_service.initialize()
+        lip_analysis_service.initialize()
+        eye_gaze_service.initialize()
+        risk_assessment_service.initialize()
+    except Exception as exc:
+        logger.warning("Step 5/6 analysis initialization warning: %s", exc)
         
     yield
     logger.info("Shutting down %s...", settings.APP_NAME)

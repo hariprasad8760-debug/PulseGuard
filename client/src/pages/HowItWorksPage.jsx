@@ -39,24 +39,24 @@ export default function HowItWorksPage({ onNavigate }) {
     },
     {
       step: '04',
-      title: 'AI Multi-Signal Extraction (Planned)',
-      desc: 'Independent modular AI pipelines evaluate face presence, landmark micro-movements, temporal consistency, physiological rPPG pulse, and synthetic artifacts.',
+      title: 'Multi-Signal AI Extraction',
+      desc: 'Independent AI pipelines evaluate face presence, 478 facial landmarks, PhysNet rPPG pulse, EfficientNet-B4 deepfake indicators, lip-audio synchronization, and eye gaze direction.',
       icon: Brain,
-      badge: 'AI Security Phase'
+      badge: 'Active in Platform'
     },
     {
       step: '05',
-      title: 'Risk Decision Engine (Planned)',
-      desc: 'The weighted decision engine aggregates individual anomaly confidence scores into an overall risk level (Secure, Warning, or Critical).',
+      title: 'Temporal & Risk Decision Engine',
+      desc: 'Evaluates head pose and multi-frame temporal continuity while correlating all 8 detection modules into explainable screening levels (Low Risk, Medium Risk, High Risk, or Inconclusive).',
       icon: Sliders,
-      badge: 'AI Security Phase'
+      badge: 'Active in Platform'
     },
     {
       step: '06',
-      title: 'Real-Time Security Telemetry (Planned)',
-      desc: 'The call interface displays transparent verification badges and liveness status directly to authorized participants during the conversation.',
+      title: 'Live Overall Review Dashboard',
+      desc: 'Displays a racing-style Overall Review meter, two-column Model Status matrix (Core AI & Temporal Analysis), and non-disruptive live notifications.',
       icon: ShieldCheck,
-      badge: 'AI Security Phase'
+      badge: 'Active in Platform'
     }
   ];
 
@@ -155,7 +155,7 @@ export default function HowItWorksPage({ onNavigate }) {
               <div className="p-4 rounded-xl bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-900/60 space-y-2">
                 <div className="w-8 h-8 rounded-lg bg-sky-600 text-white flex items-center justify-center mx-auto text-xs font-bold">3</div>
                 <h4 className="text-xs font-bold text-sky-950 dark:text-sky-300">Modular Security Panel</h4>
-                <p className="text-[11px] text-sky-800 dark:text-sky-400 leading-snug">Liveness, deepfake, and rPPG analysis pipelines (Phase 2 ready).</p>
+                <p className="text-[11px] text-sky-800 dark:text-sky-400 leading-snug">Face, rPPG, Deepfake CNN, Lip-Audio Sync, Eye Gaze, and Temporal Risk Assessment active.</p>
               </div>
             </div>
 

@@ -7,6 +7,8 @@ from app.services import (
     rppg_service,
     deepfake_service,
     temporal_service,
+    lip_analysis_service,
+    eye_gaze_service,
     risk_engine
 )
 
@@ -37,6 +39,8 @@ async def get_status() -> StatusResponse:
             rppg=rppg_service.get_status(),
             deepfake_detection=deepfake_service.get_status(),
             temporal_analysis=temporal_service.get_status(),
+            lip_analysis=lip_analysis_service.get_status(),
+            eye_gaze=eye_gaze_service.get_status(),
             risk_assessment=risk_engine.get_status()
         )
     )

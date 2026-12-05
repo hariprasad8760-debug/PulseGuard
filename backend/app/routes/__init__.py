@@ -5,6 +5,11 @@ from app.routes.status import router as status_router
 from app.routes.analysis import router as analysis_router
 from app.routes.face import router as face_router
 from app.routes.rppg import router as rppg_router
+from app.routes.deepfake import router as deepfake_router
+from app.routes.temporal import router as temporal_router
+from app.routes.lip import router as lip_router
+from app.routes.gaze import router as gaze_router
+from app.routes.risk import router as risk_router
 from app.routes.auth import router as auth_router
 
 api_router = APIRouter(prefix="/api")
@@ -13,6 +18,11 @@ api_router.include_router(status_router)
 api_router.include_router(analysis_router)
 api_router.include_router(face_router)
 api_router.include_router(rppg_router)
+api_router.include_router(deepfake_router)
+api_router.include_router(temporal_router)
+api_router.include_router(lip_router)
+api_router.include_router(gaze_router)
+api_router.include_router(risk_router)
 api_router.include_router(auth_router)
 
 __all__ = ["api_router"]

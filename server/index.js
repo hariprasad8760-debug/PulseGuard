@@ -91,6 +91,7 @@ io.on('connection', (socket) => {
         code: roomCode,
         hostId: socket.id,
         participants: new Map(),
+        riskStates: new Map(),
         maxParticipants: maxLimit,
         createdAt: Date.now()
       };
@@ -273,6 +274,36 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Live Step 6 Risk Assessment broadcast & non-disruptive notifications (Candidate & Interviewer)
+  socket.on('risk-assessment-update', ({ roomCode, assessment }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code) || !assessment) return;
+
+    const room = rooms.get(code);
+    const entry = {
+      peerId: socket.id,
+      participantName: socket.data.userName || assessment.participant_name || 'Participant',
+      isHost: Boolean(socket.data.isHost),
+      assessment,
+      updatedAt: Date.now()
+    };
+    if (!room.riskStates) {
+      room.riskStates = new Map();
+    }
+    room.riskStates.set(socket.id, entry);
+
+    // Relay update to all other participants in room (e.g. Interviewer <-> Candidate)
+    socket.to(code).emit('risk-assessment-updated', entry);
+  });
+
+  socket.on('request-risk-state', ({ roomCode }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code)) return;
+    const room = rooms.get(code);
+    if (!room.riskStates) return;
+    socket.emit('room-risk-snapshot', Array.from(room.riskStates.values()));
+  });
+
   // Explicit Leave Room
   socket.on('leave-room', () => {
     handleUserLeave(socket);
@@ -296,6 +327,9 @@ function handleUserLeave(socket) {
 
   // Remove participant from room
   room.participants.delete(socket.id);
+  if (room.riskStates) {
+    room.riskStates.delete(socket.id);
+  }
 
   // Notify all remaining participants in the room
   socket.to(roomCode).emit('user-left', {

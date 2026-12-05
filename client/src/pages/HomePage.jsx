@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import {
   Shield, Video, Users, ArrowRight, Lock, Cpu, Globe,
   Eye, Brain, Activity, CheckCircle, Zap, Copy, Check,
-  KeyRound, User, AlertCircle, X, ShieldCheck, Sparkles, ChevronDown, LogIn
+  KeyRound, User, AlertCircle, X, ShieldCheck, Sparkles, ChevronDown, LogIn,
+  Mic, Layers
 } from 'lucide-react';
 import { getSocket } from '../services/socket';
 
@@ -259,7 +260,11 @@ function FeatureCard({ icon: Icon, title, description, badge, color = 'deepsea' 
       <div className="flex items-start justify-between mb-2">
         <h3 className="text-base font-bold text-deepsea-900 dark:text-white">{title}</h3>
         {badge && (
-          <span className="ml-2 text-[10px] font-semibold uppercase tracking-wider bg-deepsea-50 dark:bg-slate-800 text-deepsea-700 dark:text-sky-300 px-2 py-0.5 rounded-full border border-deepsea-200/80 dark:border-slate-700 shrink-0">
+          <span className={`ml-2 text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full border shrink-0 ${
+            badge === 'Active'
+              ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900'
+              : 'bg-deepsea-50 dark:bg-slate-800 text-deepsea-700 dark:text-sky-300 border-deepsea-200/80 dark:border-slate-700'
+          }`}>
             {badge}
           </span>
         )}
@@ -294,7 +299,7 @@ export default function HomePage({ onEnterRoom, currentUser = null, onRequireLog
           </h1>
 
           <p className="mt-6 text-lg sm:text-xl text-slate-600 dark:text-slate-300 max-w-2xl mx-auto leading-relaxed">
-            Connect in real time while PulseGuard AI prepares to verify liveness, detect manipulation, and protect video communication.
+            Connect in real time while PulseGuard AI analyzes liveness, rPPG pulse, deepfake artifacts, lip-audio synchronization, and eye gaze direction during live calls.
           </p>
 
           <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-4">
@@ -358,17 +363,22 @@ export default function HomePage({ onEnterRoom, currentUser = null, onRequireLog
             <p className="mt-2 text-slate-600 dark:text-slate-400 text-sm max-w-xl mx-auto">Real-time communication built on a foundation designed for AI-powered security analysis.</p>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            <FeatureCard icon={Video} color="emerald" title="Real-Time Communication"
-              description="Live multi-peer video and audio calling for up to 5 participants using WebRTC." />
-            <FeatureCard icon={Eye} color="deepsea" title="Liveness Detection"
-              badge="Coming Soon"
-              description="Designed to analyze whether the participant is genuinely present during the call." />
-            <FeatureCard icon={Brain} color="deepsea" title="Deepfake Detection"
-              badge="Coming Soon"
-              description="Designed to identify potential AI-generated or manipulated video streams." />
-            <FeatureCard icon={Activity} color="deepsea" title="Privacy Protection"
-              badge="Coming Soon"
-              description="Security analysis designed with privacy-conscious processing and consent controls." />
+            <FeatureCard icon={Video} color="emerald" title="Real-Time Calling" badge="Active"
+              description="Encrypted multi-peer WebRTC video and audio calling for up to 5 participants." />
+            <FeatureCard icon={Activity} color="emerald" title="Liveness & rPPG Pulse" badge="Active"
+              description="478-point facial landmark tracking paired with PhysNet 3D-CNN physiological pulse estimation." />
+            <FeatureCard icon={Brain} color="deepsea" title="Deepfake CNN" badge="Active"
+              description="EfficientNet-B4 spatial model evaluating facial manipulation and synthetic blending cues." />
+            <FeatureCard icon={Mic} color="deepsea" title="Lip & A/V Sync Analysis" badge="Active"
+              description="Tracks mouth articulation open/close kinematics against live microphone speech RMS energy." />
+            <FeatureCard icon={Eye} color="deepsea" title="Eye Gaze Tracking" badge="Active"
+              description="Estimates camera/screen gaze directions and tracks looking-away intervals cleanly." />
+            <FeatureCard icon={Layers} color="deepsea" title="Temporal Analysis" badge="Active"
+              description="Detects frame-to-frame facial continuity breaks, lighting flicker, and prediction oscillation." />
+            <FeatureCard icon={ShieldCheck} color="emerald" title="Overall Risk Review" badge="Active"
+              description="Correlates all 8 AI modules into transparent Low, Medium, High, and Inconclusive review states." />
+            <FeatureCard icon={Lock} color="deepsea" title="Privacy Protection" badge="Active"
+              description="On-device media capture and passive audio RMS envelopes with zero stored audio or raw video." />
           </div>
         </div>
       </section>

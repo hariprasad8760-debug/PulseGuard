@@ -7,6 +7,7 @@ import AboutPage from './pages/AboutPage';
 import SettingsPage from './pages/SettingsPage';
 import LoginPage from './pages/LoginPage';
 import CallScreen from './components/CallScreen';
+import PostLoginSplash from './components/PostLoginSplash';
 import { getCurrentUser, logoutUser } from './services/api';
 
 export default function App() {
@@ -16,6 +17,8 @@ export default function App() {
   
   // Authenticated user state
   const [currentUser, setCurrentUser] = useState(() => getCurrentUser());
+  // Post-login black splash intro overlay (< 4s total transition)
+  const [showPostLoginSplash, setShowPostLoginSplash] = useState(false);
 
   // Theme state ('light' | 'dark')
   const [theme, setTheme] = useState(() => localStorage.getItem('pg_theme') || 'light');
@@ -60,12 +63,14 @@ export default function App() {
   };
 
   const handleLoginSuccess = (userData) => {
+    setShowPostLoginSplash(true);
     setCurrentUser(userData);
     setCurrentPage('home');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleLogout = () => {
+    setShowPostLoginSplash(false);
     logoutUser();
     setCurrentUser(null);
     setCurrentPage('home');
@@ -98,6 +103,11 @@ export default function App() {
     <div className={`${
       isInCall ? 'h-screen w-screen overflow-hidden bg-slate-950' : 'min-h-screen bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-200'
     } flex flex-col selection:bg-deepsea-100 selection:text-deepsea-900 font-sans`}>
+
+      {/* Post-Login Black Intro Splash Overlay (< 4s reveal into Home screen) */}
+      {showPostLoginSplash && (
+        <PostLoginSplash onComplete={() => setShowPostLoginSplash(false)} />
+      )}
 
       {/* Global Navigation Header — hidden during video call for true full-screen immersion */}
       {!isInCall && (

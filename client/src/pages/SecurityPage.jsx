@@ -1,5 +1,5 @@
 import React from 'react';
-import { Shield, Eye, RefreshCw, AlertTriangle, Cpu, Activity, ChevronRight } from 'lucide-react';
+import { Shield, Eye, RefreshCw, AlertTriangle, Cpu, Activity, ChevronRight, Mic } from 'lucide-react';
 
 const threats = [
   {
@@ -34,9 +34,21 @@ const threats = [
   },
   {
     icon: Activity,
-    title: 'Physiological Verification',
-    description: 'Remote Photoplethysmography (rPPG) measures subtle skin color changes caused by blood flow and heartbeat — visible only in genuine live faces. Absence of a detectable physiological signal can indicate a spoofed participant.',
-    technical: 'rPPG (CHROM/POS algorithm), heart rate estimation',
+    title: 'Physiological Verification (rPPG)',
+    description: 'Remote Photoplethysmography (rPPG) estimates cardiac blood volume pulse from subtle facial skin changes using PhysNet 3D-CNN.',
+    technical: 'PhysNet rPPG 3D-CNN, heart rate & SNR quality',
+  },
+  {
+    icon: Mic,
+    title: 'Lip Movement & A/V Synchronization',
+    description: 'Tracks inner mouth opening/closing kinematics over time and compares articulation rhythm against passive microphone speech RMS.',
+    technical: 'MAR kinematics, envelope cross-correlation, offset analysis',
+  },
+  {
+    icon: Eye,
+    title: 'Eye Gaze & Screen Attention',
+    description: 'Estimates approximate camera/screen gaze directions from iris landmarks and monitors looking-away duration without classifying distraction as fraud.',
+    technical: '2D iris projection, occlusion & blink tolerance',
   },
 ];
 
@@ -94,9 +106,9 @@ export default function SecurityPage() {
           <p className="text-slate-600 text-sm mb-8 max-w-xl mx-auto">The planned AI analysis pipeline processes participant video through multiple sequential stages.</p>
           <div className="flex flex-wrap items-center justify-center gap-2">
             {[
-              'Face Detection', 'Face Tracking', 'Facial Landmarks',
-              'Liveness Detection', 'Facial Behavior', 'rPPG Analysis',
-              'Deepfake Detection', 'Temporal Consistency', 'Risk Decision Engine'
+              'Face Detection', 'Facial Landmarks', 'PhysNet rPPG',
+              'Deepfake CNN', 'Head Rotation', 'Lip & A/V Sync',
+              'Eye Gaze Tracking', 'Temporal Consistency', 'Overall Risk Review'
             ].map((step, i, arr) => (
               <React.Fragment key={step}>
                 <div className="bg-white border border-deepsea-200 text-deepsea-800 text-xs font-semibold px-3 py-2 rounded-xl shadow-xs">
@@ -106,7 +118,7 @@ export default function SecurityPage() {
               </React.Fragment>
             ))}
           </div>
-          <p className="mt-6 text-xs text-slate-400">This pipeline is under active development. No AI analysis is currently active during calls.</p>
+          <p className="mt-6 text-xs text-slate-500">All 8 screening modules run live inside the AI Security Panel as assistive screening indicators for human review.</p>
         </div>
       </section>
     </div>

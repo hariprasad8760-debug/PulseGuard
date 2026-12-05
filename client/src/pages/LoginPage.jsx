@@ -16,6 +16,7 @@ import {
   Loader2,
   LockKeyhole
 } from 'lucide-react';
+import BrandLogo from '../components/BrandLogo';
 
 export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleTheme, onGuestAccess }) {
   const [mode, setMode] = useState('signin'); // 'signin' | 'signup'
@@ -138,7 +139,7 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
         if (onLoginSuccess) {
           onLoginSuccess(userData);
         }
-      }, 700);
+      }, 250);
     } catch (err) {
       setErrorMessage('Unable to sign in. Please verify your connection.');
     } finally {
@@ -224,7 +225,7 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
         if (onLoginSuccess) {
           onLoginSuccess(userData);
         }
-      }, 700);
+      }, 250);
     } catch (err) {
       setErrorMessage('Unable to complete registration. Please try again.');
     } finally {
@@ -369,12 +370,9 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
     <div className="min-h-screen w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-between transition-colors duration-200 font-sans selection:bg-deepsea-100 selection:text-deepsea-900">
       
       {/* Top Header Bar */}
-      <header className="w-full max-w-7xl mx-auto px-6 sm:px-8 lg:px-12 py-6 flex items-center justify-between">
-        <div className="flex items-center space-x-3">
-          <div className="w-10 h-10 rounded-xl bg-deepsea-900 dark:bg-deepsea-800 flex items-center justify-center shadow-md shadow-deepsea-900/15">
-            <Shield className="w-5 h-5 text-sky-400" />
-          </div>
-          <span className="font-extrabold text-2xl text-deepsea-900 dark:text-white tracking-tight">PulseGuard AI</span>
+      <header className="w-full max-w-7xl mx-auto px-6 sm:px-8 lg:px-12 py-5 flex items-center justify-between">
+        <div className="flex items-center">
+          <BrandLogo size="lg" />
         </div>
 
         {/* Theme Toggle Button */}

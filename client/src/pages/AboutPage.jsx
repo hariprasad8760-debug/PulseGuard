@@ -13,7 +13,8 @@ import {
   FileCheck2,
   Layers,
   Brain,
-  Video
+  Video,
+  Mic
 } from 'lucide-react';
 
 const threats = [
@@ -49,33 +50,45 @@ const threats = [
   },
   {
     icon: Activity,
-    title: 'Physiological Verification',
-    description: 'Remote Photoplethysmography (rPPG) measures subtle skin color changes caused by blood flow and heartbeat — visible only in genuine live human faces. Absence of a physiological signal indicates a non-live participant.',
-    technical: 'rPPG (CHROM/POS algorithm), heart rate estimation',
+    title: 'Physiological Verification (rPPG)',
+    description: 'Remote Photoplethysmography (rPPG) estimates cardiac blood volume pulse from subtle facial skin fluctuations using PhysNet 3D-CNN.',
+    technical: 'PhysNet rPPG 3D-CNN, heart rate & SNR quality estimation',
+  },
+  {
+    icon: Mic,
+    title: 'Lip Movement & A/V Synchronization',
+    description: 'Tracks inner mouth aspect ratio (MAR) opening and closing cycles over time and compares visible articulation energy against passive microphone speech RMS.',
+    technical: 'MAR kinematics, envelope cross-correlation, offset detection',
+  },
+  {
+    icon: Eye,
+    title: 'Eye Gaze & Screen Attention Tracking',
+    description: 'Uses MediaPipe iris & eyelid landmarks to estimate approximate gaze directions (Camera, Screen, Left, Right, Up, Down) without classifying looking away as fraud.',
+    technical: '2D iris projection geometry, look-away duration & occlusion tolerance',
   },
 ];
 
 const techAreas = [
-  { title: 'WebRTC', desc: 'Real-time peer-to-peer browser video and audio transport with ultra-low latency.', category: 'Communication' },
-  { title: 'Real-Time Communication', desc: 'Socket.IO event-driven signaling for rapid room matching and multi-peer SDP handshake.', category: 'Communication' },
-  { title: 'Computer Vision', desc: 'Frame preprocessing, region-of-interest segmentation, and dynamic lighting normalization.', category: 'Vision' },
-  { title: 'Deep Learning', desc: 'Neural network architectures for synthetic facial boundary and temporal artifact detection.', category: 'AI Models' },
-  { title: 'Face Liveness', desc: 'Passive and active presentation attack detection (PAD) against print and replay spoofing.', category: 'Security' },
-  { title: 'Deepfake Detection', desc: 'Detection of face-swapped, morphed, or GAN/diffusion synthesized facial video streams.', category: 'Security' },
-  { title: 'rPPG Biometrics', desc: 'Remote photoplethysmography estimating blood volume pulse from facial pixel fluctuations.', category: 'Biometrics' },
-  { title: 'Artificial Intelligence', desc: 'Multi-signal ensemble risk scoring engine computing holistic participant integrity.', category: 'AI Models' }
+  { title: 'WebRTC & Socket.IO', desc: 'Real-time peer-to-peer browser video/audio transport and room signaling.', category: 'Communication' },
+  { title: 'Computer Vision', desc: '478-point MediaPipe facial mesh, head pose continuity, and ROI segmentation.', category: 'Vision' },
+  { title: 'Deepfake CNN', desc: 'Pretrained EfficientNet-B4 spatial forgery indicator classification.', category: 'AI Models' },
+  { title: 'PhysNet rPPG', desc: '3D-CNN remote photoplethysmography blood volume pulse extraction.', category: 'Biometrics' },
+  { title: 'Lip & A/V Sync', desc: 'Visible mouth articulation tracking synchronized with Web Audio RMS activity.', category: 'Biometrics' },
+  { title: 'Eye Gaze Tracking', desc: 'Iris landmark gaze direction estimation and blink/glare handling.', category: 'Vision' },
+  { title: 'Temporal Consistency', desc: 'Multi-frame tracking continuity, luminance separation, and stability analysis.', category: 'AI Models' },
+  { title: 'Unified AI Risk Engine', desc: 'Hysteresis-aware multi-signal screening dashboard without single-frame false positives.', category: 'Security' }
 ];
 
 const pipelineSteps = [
-  'Face Detection', 
-  'Face Tracking', 
+  'Face Detection',
   'Facial Landmarks',
-  'Liveness Detection', 
-  'Facial Behavior', 
-  'rPPG Analysis',
-  'Deepfake Detection', 
-  'Temporal Consistency', 
-  'Risk Decision Engine'
+  'PhysNet rPPG Pulse',
+  'Deepfake CNN',
+  'Head Rotation',
+  'Lip & Audio Sync',
+  'Eye Gaze Tracking',
+  'Temporal Consistency',
+  'Overall Risk Review'
 ];
 
 export default function AboutPage() {
@@ -145,8 +158,8 @@ export default function AboutPage() {
             </div>
           </div>
 
-          {/* 6 Threat Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {/* Threat Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
             {threats.map((threat) => {
               const Icon = threat.icon;
               return (
@@ -231,7 +244,7 @@ export default function AboutPage() {
               <span>Development Stage Disclosure</span>
             </div>
             <p className="text-xs text-sky-800 dark:text-sky-300 leading-relaxed">
-              The communication platform (Mesh WebRTC video calling up to 5 people, Socket.IO signaling, room management, moveable user preview, and call controls) is active and functional. The deepfake, rPPG, and liveness algorithms are in modular research phases and will be integrated into the live stream pipeline in the next phase.
+              Multi-participant WebRTC calling, MediaPipe face/landmark tracking, PhysNet rPPG, EfficientNet-B4 Deepfake CNN, Lip-Audio Synchronization, Eye Gaze Tracking, Temporal Consistency, and Unified AI Risk Review are integrated into the live AI Security Panel as assistive screening indicators for human review.
             </p>
           </div>
         </div>

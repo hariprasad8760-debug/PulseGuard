@@ -2,9 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, Eye, Cpu, Activity, Brain, ChevronDown, ChevronUp,
   X, Server, CheckCircle2, AlertTriangle, Clock, RefreshCw,
-  Layers, Lock, Sparkles
+  Layers, Lock, Sparkles, Mic
 } from 'lucide-react';
-import { checkBackendHealth } from '../services/api';
+import { checkBackendHealth, getBackendStatus } from '../services/api';
+import OverallReviewDashboard from './OverallReviewDashboard';
 
 /**
  * LiveBvpWaveform — 60 FPS Continuous Streaming Cardiac Monitor.
@@ -230,23 +231,47 @@ export default function SecurityPanel({
   faceData = null,
   rppgData = null,
   rppgStatus = 'idle', // 'idle' | 'collecting' | 'analyzing' | 'available' | 'unavailable' | 'error'
+  deepfakeData = null,
+  deepfakeStatus = 'idle', // 'idle' | 'analyzing' | 'available' | 'inconclusive' | 'unavailable'
+  lastDeepfakeAnalyzedAt = null,
+  temporalData = null,
+  temporalStatus = 'idle', // 'idle' | 'analyzing' | 'available' | 'insufficient_data' | 'unavailable'
+  lipData = null,
+  lipStatus = 'idle',
+  gazeData = null,
+  gazeStatus = 'idle',
+  isAudioMuted = false,
+  riskAssessment = null,
+  peerRiskMap = {},
+  isHost = false,
+  userName = 'You',
   lastAnalyzedAt = null,
   isDocked = false
 }) {
   const [technicalExpanded, setTechnicalExpanded] = useState(false);
   const [backendState, setBackendState] = useState('checking'); // 'checking' | 'connected' | 'unavailable'
+  const [backendModules, setBackendModules] = useState(null);
+  const [selectedRiskView, setSelectedRiskView] = useState('auto'); // 'auto' | 'local' | peerId
 
-  // Periodic health check
+  // Periodic health + module readiness check (/api/health & /api/status)
   useEffect(() => {
     let isMounted = true;
     async function verifyBackend() {
-      const result = await checkBackendHealth();
+      const [healthRes, statusRes] = await Promise.all([
+        checkBackendHealth(),
+        getBackendStatus()
+      ]);
       if (!isMounted) return;
-      setBackendState(result.available ? 'connected' : 'unavailable');
+      setBackendState(healthRes.available ? 'connected' : 'unavailable');
+      if (statusRes?.success && statusRes?.data?.modules) {
+        setBackendModules(statusRes.data.modules);
+      } else if (!healthRes.available) {
+        setBackendModules(null);
+      }
     }
 
     verifyBackend();
-    const interval = setInterval(verifyBackend, 12000);
+    const interval = setInterval(verifyBackend, 10000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -267,6 +292,207 @@ export default function SecurityPanel({
   const hasFace = Boolean(faceData && faceData.face_detected && faceData.face_count > 0);
   const faceCount = faceData?.face_count || 0;
   const primaryFace = faceData?.faces?.[0] || null;
+
+  // Derive honest Deepfake CNN presentation state (strictly independent from rPPG & face presence)
+  const getDeepfakeDisplay = () => {
+    if (backendState === 'unavailable' || deepfakeStatus === 'unavailable' || deepfakeData?.status === 'error') {
+      return {
+        label: 'Model Unavailable',
+        badgeClass: 'bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-400 border-rose-200 dark:border-rose-900',
+        textClass: 'text-rose-600 dark:text-rose-400',
+        modelStatusText: 'Model Unavailable',
+        processingText: 'Backend or CNN weights unavailable'
+      };
+    }
+
+    if (deepfakeStatus === 'analyzing') {
+      return {
+        label: 'Analyzing',
+        badgeClass: 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-900',
+        textClass: 'text-blue-600 dark:text-blue-400',
+        modelStatusText: 'Active (EfficientNet-B4)',
+        processingText: 'Running CNN inference...'
+      };
+    }
+
+    if (!hasFace || !deepfakeData || deepfakeData.status === 'insufficient_data' || !deepfakeData.face_detected) {
+      return {
+        label: 'Inconclusive',
+        badgeClass: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700',
+        textClass: 'text-slate-600 dark:text-slate-400',
+        modelStatusText: 'Active (EfficientNet-B4)',
+        processingText: hasFace ? 'Awaiting frame cycle...' : 'Insufficient evidence (no active face)'
+      };
+    }
+
+    if (deepfakeData.prediction === 'Potentially Manipulated') {
+      return {
+        label: 'Potentially Manipulated',
+        badgeClass: 'bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-400 border-rose-200 dark:border-rose-900',
+        textClass: 'text-rose-600 dark:text-rose-400',
+        modelStatusText: 'Active (EfficientNet-B4)',
+        processingText: `Completed (${deepfakeData.processing_time_ms} ms)`
+      };
+    }
+
+    if (deepfakeData.prediction === 'Potentially Real') {
+      return {
+        label: 'Potentially Real',
+        badgeClass: 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900',
+        textClass: 'text-emerald-600 dark:text-emerald-400',
+        modelStatusText: 'Active (EfficientNet-B4)',
+        processingText: `Completed (${deepfakeData.processing_time_ms} ms)`
+      };
+    }
+
+    return {
+      label: 'Inconclusive',
+      badgeClass: 'bg-amber-50 dark:bg-amber-950/70 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-900',
+      textClass: 'text-amber-600 dark:text-amber-400',
+      modelStatusText: 'Active (EfficientNet-B4)',
+      processingText: deepfakeData?.processing_time_ms ? `Completed (${deepfakeData.processing_time_ms} ms)` : 'Evaluating'
+    };
+  };
+
+  const dfDisplay = getDeepfakeDisplay();
+  const hasValidDeepfakeScores = Boolean(
+    hasFace &&
+    backendState !== 'unavailable' &&
+    deepfakeStatus !== 'unavailable' &&
+    deepfakeData?.status === 'success' &&
+    deepfakeData.face_detected &&
+    deepfakeData.fake_probability !== null &&
+    deepfakeData.real_probability !== null
+  );
+
+  // Derive honest Temporal & Behavioural Analysis presentation state
+  const isTemporalReady = Boolean(
+    backendState !== 'unavailable' &&
+    temporalStatus !== 'unavailable' &&
+    temporalData &&
+    temporalData.status === 'success'
+  );
+
+  const getTemporalBadge = () => {
+    if (backendState === 'unavailable' || temporalStatus === 'unavailable') {
+      return {
+        label: 'Insufficient Data',
+        badgeClass: 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700',
+        statusText: 'Insufficient Data'
+      };
+    }
+    if (temporalStatus === 'analyzing' && !temporalData) {
+      return {
+        label: 'Analyzing',
+        badgeClass: 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-900',
+        statusText: 'Analyzing sequence...'
+      };
+    }
+    if (!isTemporalReady) {
+      return {
+        label: 'Insufficient Data',
+        badgeClass: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700',
+        statusText: 'Insufficient Data'
+      };
+    }
+    if (temporalData.temporal_status === 'Inconsistencies Detected') {
+      return {
+        label: 'Inconsistencies Detected',
+        badgeClass: 'bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-400 border-rose-200 dark:border-rose-900',
+        statusText: 'Inconsistencies Detected'
+      };
+    }
+    return {
+      label: 'Consistent',
+      badgeClass: 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900',
+      statusText: 'Consistent'
+    };
+  };
+
+  const tempDisplay = getTemporalBadge();
+  const tempContinuity = isTemporalReady
+    ? temporalData.tracking_continuity?.status || 'Insufficient Data'
+    : 'Insufficient Data';
+  const tempMovement = isTemporalReady
+    ? temporalData.facial_behaviour?.movement_consistency || 'Insufficient Data'
+    : 'Insufficient Data';
+  const tempRppgAvail = temporalData?.model_availability?.rppg || (rppgData?.signal_available ? 'Available' : 'Unavailable');
+  const tempCnnAvail = temporalData?.model_availability?.deepfake_cnn || (hasValidDeepfakeScores ? 'Available' : 'Unavailable');
+  const tempLipAvail = temporalData?.model_availability?.lip_analysis || (lipData?.status === 'success' ? 'Available' : 'Unavailable');
+  const tempGazeAvail = temporalData?.model_availability?.eye_gaze || (gazeData?.status === 'success' ? 'Available' : 'Unavailable');
+  const tempInconsistencies = isTemporalReady ? temporalData.detected_inconsistencies || [] : [];
+  const tempWarnings = temporalData?.warnings || [];
+
+  // Shared badge styling for Step 5 labels: Normal, Possible Inconsistency, Insufficient Data, Tracking Unavailable
+  const getStep5BadgeClass = (label) => {
+    if (label === 'Normal' || label === 'Consistent') {
+      return 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900';
+    }
+    if (label === 'Possible Inconsistency' || label === 'Inconsistencies Detected') {
+      return 'bg-rose-50 dark:bg-rose-950/70 text-rose-700 dark:text-rose-400 border-rose-200 dark:border-rose-900';
+    }
+    if (label === 'Tracking Unavailable') {
+      return 'bg-amber-50 dark:bg-amber-950/70 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-900';
+    }
+    return 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700';
+  };
+
+  // Derive honest Lip & A/V Sync display labels
+  const lipReady = backendState !== 'unavailable' && lipStatus !== 'unavailable' && lipData?.status === 'success';
+  const lipTrackingLabel =
+    backendState === 'unavailable' || lipStatus === 'unavailable' || lipData?.status === 'unavailable'
+      ? 'Tracking Unavailable'
+      : lipReady
+      ? lipData.lip_tracking_status || 'Normal'
+      : 'Insufficient Data';
+
+  const avSyncLabel =
+    backendState === 'unavailable' || lipStatus === 'unavailable' || lipData?.status === 'unavailable'
+      ? 'Tracking Unavailable'
+      : lipReady
+      ? lipData.audio_video_sync_status || 'Insufficient Data'
+      : 'Insufficient Data';
+
+  // Derive honest Eye Gaze display labels
+  const gazeReady = backendState !== 'unavailable' && gazeStatus !== 'unavailable' && gazeData?.status === 'success';
+  const gazeTrackingLabel =
+    backendState === 'unavailable' || gazeStatus === 'unavailable' || gazeData?.status === 'unavailable'
+      ? 'Tracking Unavailable'
+      : gazeReady
+      ? gazeData.gaze_tracking_status || 'Normal'
+      : 'Insufficient Data';
+
+  const gazeDirectionLabel =
+    gazeTrackingLabel === 'Tracking Unavailable'
+      ? 'Tracking Unavailable'
+      : gazeReady
+      ? gazeData.current_gaze_direction || 'Insufficient Data'
+      : 'Insufficient Data';
+
+  const formatDurationSec = (ms) => {
+    if (typeof ms !== 'number' || Number.isNaN(ms)) return 'Insufficient Data';
+    return `${(ms / 1000).toFixed(1)}s`;
+  };
+
+  // Resolve active Unified Risk Dashboard target (supports Interviewer monitoring Candidate or Local view)
+  const peerRiskList = Object.values(peerRiskMap || {});
+  let displayedRisk = riskAssessment;
+  let displayedTargetLabel = `${userName} (${isHost ? 'Interviewer / Local' : 'Candidate / Local'})`;
+
+  if (selectedRiskView !== 'local') {
+    if (selectedRiskView === 'auto' && isHost && peerRiskList.length > 0) {
+      displayedRisk = peerRiskList[0].assessment;
+      displayedTargetLabel = `${peerRiskList[0].participantName} (Remote Candidate)`;
+    } else if (selectedRiskView !== 'auto') {
+      const match = peerRiskList.find((p) => p.peerId === selectedRiskView);
+      if (match) {
+        displayedRisk = match.assessment;
+        displayedTargetLabel = `${match.participantName} (${match.isHost ? 'Interviewer' : 'Candidate'})`;
+      }
+    }
+  }
+
+  const riskLevelText = backendState === 'unavailable' ? 'INCONCLUSIVE' : (displayedRisk?.risk_level || 'INCONCLUSIVE');
 
   // Analysis State Badge
   const getAnalysisStateBadge = () => {
@@ -318,7 +544,7 @@ export default function SecurityPanel({
         className={
           isDocked
             ? "w-full h-full bg-white dark:bg-slate-900 flex flex-col font-sans select-none overflow-hidden"
-            : `fixed inset-y-0 right-0 z-40 w-full sm:w-96 md:w-[420px] bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col transform transition-transform duration-300 ease-in-out font-sans select-none ${
+            : `fixed inset-y-0 right-0 z-40 w-full sm:w-96 md:w-[440px] lg:w-[480px] bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col transform transition-transform duration-300 ease-in-out font-sans select-none ${
                 isOpen ? 'translate-x-0' : 'translate-x-full pointer-events-none'
               }`
         }
@@ -352,7 +578,7 @@ export default function SecurityPanel({
         </div>
 
         {/* Scrollable Content Container */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-4">
 
           {/* Analysis State & Timestamp Bar */}
           <div className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs">
@@ -396,6 +622,31 @@ export default function SecurityPanel({
               )}
             </div>
           </div>
+
+          <OverallReviewDashboard
+            riskLevelText={riskLevelText}
+            displayedRisk={displayedRisk}
+            backendState={backendState}
+            backendModules={backendModules}
+            peerRiskList={peerRiskList}
+            selectedRiskView={selectedRiskView}
+            onSelectRiskView={setSelectedRiskView}
+            isHost={isHost}
+            userName={userName}
+            displayedTargetLabel={displayedTargetLabel}
+            analysisState={analysisState}
+            faceData={faceData}
+            rppgData={rppgData}
+            rppgStatus={rppgStatus}
+            deepfakeData={deepfakeData}
+            deepfakeStatus={deepfakeStatus}
+            lipData={lipData}
+            lipStatus={lipStatus}
+            gazeData={gazeData}
+            gazeStatus={gazeStatus}
+            temporalData={temporalData}
+            temporalStatus={temporalStatus}
+          />
 
           {/* Section 1: Human Liveness Assessment */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
@@ -599,7 +850,7 @@ export default function SecurityPanel({
             </div>
           </section>
 
-          {/* Section 2: Deepfake Detection */}
+          {/* Section 2: Deepfake Detection (EfficientNet-B4 CNN) */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
               <div className="flex items-center space-x-2">
@@ -608,27 +859,340 @@ export default function SecurityPanel({
                   Deepfake Detection
                 </h3>
               </div>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full border bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700">
-                INCONCLUSIVE
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${dfDisplay.badgeClass}`}>
+                {dfDisplay.label}
               </span>
             </div>
 
             <div className="space-y-2 text-xs">
               <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Detector Availability:</span>
-                <span className="font-semibold text-slate-500 dark:text-slate-400">Not available yet</span>
+                <span className="text-slate-500 dark:text-slate-400">Model Status:</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                  {dfDisplay.modelStatusText}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Latest Prediction:</span>
+                <span className={`font-bold ${dfDisplay.textClass}`}>
+                  {dfDisplay.label}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Model Score (Softmax):</span>
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                  {hasValidDeepfakeScores
+                    ? `Fake ${(deepfakeData.fake_probability * 100).toFixed(1)}% | Real ${(deepfakeData.real_probability * 100).toFixed(1)}%`
+                    : 'Not Available'}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Processing Status:</span>
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  {dfDisplay.processingText}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Last Analysis Time:</span>
+                <span className="font-mono text-slate-600 dark:text-slate-400">
+                  {lastDeepfakeAnalyzedAt
+                    ? new Date(lastDeepfakeAnalyzedAt).toLocaleTimeString()
+                    : 'Pending'}
+                </span>
+              </div>
+
+              {hasValidDeepfakeScores && deepfakeData?.message && (
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 italic pt-0.5">
+                  {deepfakeData.message}
+                </div>
+              )}
+            </div>
+
+            {hasValidDeepfakeScores && (
+              <div className="pt-0.5 space-y-1">
+                <div className="flex justify-between text-[10px] text-slate-400 font-mono">
+                  <span>Real {(deepfakeData.real_probability * 100).toFixed(1)}%</span>
+                  <span>Manipulation {(deepfakeData.fake_probability * 100).toFixed(1)}%</span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
+                  <div
+                    className="bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${Math.round(deepfakeData.real_probability * 100)}%` }}
+                  />
+                  <div
+                    className="bg-rose-500 transition-all duration-300"
+                    style={{ width: `${Math.round(deepfakeData.fake_probability * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+              <strong>Scientific Limitation:</strong> CNN softmax scores are uncalibrated single-frame indicators trained on known forgery datasets. They remain independent of rPPG pulse and do not prove authenticity or manipulation alone.
+            </div>
+          </section>
+
+          {/* Section 3: Lip Movement Analysis (Step 5) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center space-x-2">
+                <Activity className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                  Lip Movement Analysis
+                </h3>
+              </div>
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${getStep5BadgeClass(lipTrackingLabel)}`}>
+                {lipTrackingLabel}
+              </span>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Lip Tracking Status:</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-200">{lipTrackingLabel}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">CNN Model Status:</span>
+                <span className="text-slate-500 dark:text-slate-400">Mouth Activity:</span>
                 <span className="font-semibold text-slate-700 dark:text-slate-300">
-                  Deepfake detection is not available yet.
+                  {lipReady ? lipData.mouth_activity_state : 'Insufficient Data'}
+                </span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Opening / Closing Cycles:</span>
+                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                  {lipReady
+                    ? `${lipData.opening_closing_cycles} cycles (${lipData.speaking_rate_hz ?? 0} Hz)`
+                    : 'Insufficient Data'}
+                </span>
+              </div>
+              <div className="flex justify-between py-1">
+                <span className="text-slate-500 dark:text-slate-400">Mean Mouth Opening (MAR):</span>
+                <span className="font-mono text-slate-700 dark:text-slate-300">
+                  {lipReady && lipData.mean_mouth_opening !== null
+                    ? `${lipData.mean_mouth_opening} (score ${lipData.lip_movement_score ?? 0})`
+                    : 'Insufficient Data'}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {/* Section 4: Audio-Video Synchronization (Step 5) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center space-x-2">
+                <Mic className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                  Audio-Video Synchronization
+                </h3>
+              </div>
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${getStep5BadgeClass(avSyncLabel)}`}>
+                {avSyncLabel}
+              </span>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">A/V Synchronization Status:</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-200">{avSyncLabel}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Microphone Activity:</span>
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  {isAudioMuted
+                    ? 'Muted by participant'
+                    : lipReady && lipData.audio_active_ratio !== null
+                    ? `${Math.round(lipData.audio_active_ratio * 100)}% active speech energy`
+                    : 'Insufficient Data'}
+                </span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Envelope Correlation / Lag:</span>
+                <span className="font-mono text-slate-700 dark:text-slate-300">
+                  {lipReady && lipData.av_correlation !== null
+                    ? `r=${lipData.av_correlation} (${lipData.estimated_av_offset_ms ?? 0} ms)`
+                    : 'Insufficient Data'}
+                </span>
+              </div>
+              {lipData?.message && (
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 italic pt-0.5">
+                  {lipData.message}
+                </div>
+              )}
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+              <strong>Method Scope:</strong> Compares visible mouth articulation energy against Web Audio RMS without storing audio. Does not verify phonemes or spoken words.
+            </div>
+          </section>
+
+          {/* Section 5: Eye Gaze Tracking (Step 5) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center space-x-2">
+                <Eye className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                  Eye Gaze Tracking
+                </h3>
+              </div>
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${getStep5BadgeClass(gazeTrackingLabel)}`}>
+                {gazeTrackingLabel}
+              </span>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Gaze Tracking Status:</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-200">{gazeTrackingLabel}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Estimated Gaze Direction:</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">{gazeDirectionLabel}</span>
+              </div>
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Time Spent Looking Away:</span>
+                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                  {gazeReady
+                    ? `${formatDurationSec(gazeData.look_away_duration_ms)} (${gazeData.look_away_percentage ?? 0}%)`
+                    : 'Insufficient Data'}
+                </span>
+              </div>
+              <div className="flex justify-between py-1">
+                <span className="text-slate-500 dark:text-slate-400">Gaze Shifts / Occlusions:</span>
+                <span className="font-mono text-slate-700 dark:text-slate-300">
+                  {gazeReady
+                    ? `${gazeData.gaze_changes_count} shift(s), ${gazeData.blink_or_occlusion_frames} blink/occ`
+                    : 'Insufficient Data'}
                 </span>
               </div>
             </div>
 
-            <p className="text-[10px] text-slate-400 dark:text-slate-500 leading-relaxed">
-              Pretrained CNN inference is scheduled for Step 4. Zero fabricated risk scores are displayed.
-            </p>
+            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+              <strong>Ethical Limitation:</strong> Approximate gaze estimation from 2D iris landmarks can be affected by glasses glare or lighting. Looking away is never classified as cheating or fraud.
+            </div>
+          </section>
+
+          {/* Section 6: Temporal Analysis (Step 5) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center space-x-2">
+                <Layers className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                  Temporal Analysis
+                </h3>
+              </div>
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${tempDisplay.badgeClass}`}>
+                {tempDisplay.label}
+              </span>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Temporal Consistency Status:</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                  {tempDisplay.statusText}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Tracking Continuity:</span>
+                <span className={`font-semibold ${
+                  tempContinuity === 'Stable'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : tempContinuity === 'Intermittent'
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : tempContinuity === 'Unstable'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}>
+                  {tempContinuity}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Facial Movement Consistency:</span>
+                <span className={`font-semibold ${
+                  tempMovement === 'Irregular'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : tempMovement === 'Insufficient Data'
+                    ? 'text-slate-500 dark:text-slate-400'
+                    : 'text-emerald-600 dark:text-emerald-400'
+                }`}>
+                  {tempMovement}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">rPPG / CNN / Lip / Gaze:</span>
+                <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                  {backendState === 'unavailable'
+                    ? 'Unavailable'
+                    : `${tempRppgAvail === 'Available' ? 'rPPG:OK' : 'rPPG:--'} | ${tempCnnAvail === 'Available' ? 'CNN:OK' : 'CNN:--'} | ${tempLipAvail === 'Available' ? 'Lip:OK' : 'Lip:--'} | ${tempGazeAvail === 'Available' ? 'Gaze:OK' : 'Gaze:--'}`}
+                </span>
+              </div>
+
+              <div className="py-1 border-b border-slate-50 dark:border-slate-800/60 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Detected Inconsistencies:</span>
+                  <span className={`font-semibold ${
+                    !isTemporalReady
+                      ? 'text-slate-500 dark:text-slate-400'
+                      : tempInconsistencies.length > 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  }`}>
+                    {!isTemporalReady
+                      ? 'Insufficient Data'
+                      : tempInconsistencies.length === 0
+                      ? 'None Detected'
+                      : `${tempInconsistencies.length} Flagged`}
+                  </span>
+                </div>
+                {tempInconsistencies.length > 0 && (
+                  <ul className="text-[11px] text-rose-600 dark:text-rose-400 space-y-0.5 pl-3 list-disc">
+                    {tempInconsistencies.slice(0, 3).map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="py-1 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Analysis Warnings:</span>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    {!isTemporalReady && tempWarnings.length === 0
+                      ? 'Insufficient Data'
+                      : tempWarnings.length === 0
+                      ? 'None'
+                      : `${tempWarnings.length} Notice(s)`}
+                  </span>
+                </div>
+                {tempWarnings.length > 0 && (
+                  <ul className="text-[11px] text-amber-600 dark:text-amber-400 space-y-0.5 pl-3 list-disc">
+                    {tempWarnings.slice(0, 3).map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {isTemporalReady && temporalData?.facial_behaviour && (
+                <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-3 gap-y-1">
+                  <span>Blinks: <strong>{temporalData.facial_behaviour.blink_count}</strong></span>
+                  <span>Head: <strong>{temporalData.facial_behaviour.head_movement_state}</strong></span>
+                  {temporalData.facial_behaviour.lighting_adaptation_detected && (
+                    <span>Lighting: <strong>Ambient Shift (Normal)</strong></span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+              <strong>Scientific Limitation:</strong> Normal blinking, expressions, head movement, and lighting adaptation are tolerated as human behaviour. Blinking or tracking continuity alone cannot prove authenticity, and missing models never trigger manipulation flags.
+            </div>
           </section>
 
           {/* Section 3: Technical Details (Expandable) */}
@@ -687,38 +1251,35 @@ export default function SecurityPanel({
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
                     <span className="text-slate-500">Deepfake CNN:</span>
-                    <span className="text-slate-400 italic">Not available yet.</span>
+                    <span className="font-mono text-slate-700 dark:text-slate-300">
+                      {hasValidDeepfakeScores
+                        ? `EfficientNet-B4 (${dfDisplay.label}, ${deepfakeData.processing_time_ms} ms)`
+                        : dfDisplay.modelStatusText}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
+                    <span className="text-slate-500">Lip &amp; Gaze Tracking:</span>
+                    <span className="font-mono text-slate-700 dark:text-slate-300">
+                      {`Lip: ${lipTrackingLabel} | A/V: ${avSyncLabel} | Gaze: ${gazeDirectionLabel}`}
+                    </span>
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
                     <span className="text-slate-500">Temporal Analysis:</span>
-                    <span className="text-slate-400 italic">Not available yet.</span>
+                    <span className="font-mono text-slate-700 dark:text-slate-300">
+                      {isTemporalReady
+                        ? `${temporalData.temporal_status} (${temporalData.face_frames_evaluated}/${temporalData.frames_evaluated} frames, jitter=${temporalData.facial_behaviour?.landmark_jitter_iod ?? '--'} IOD)`
+                        : 'Insufficient Data'}
+                    </span>
                   </div>
                   <div className="flex justify-between py-1">
                     <span className="text-slate-500">Risk Assessment:</span>
-                    <span className="text-slate-400 italic">Not fully implemented yet.</span>
+                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                      {riskLevelText} ({displayedRisk?.active_modules_count || 0}/8 modules)
+                    </span>
                   </div>
                 </div>
               </div>
             )}
-          </section>
-
-          {/* Section 4: Overall Assessment */}
-          <section className="bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 shadow-xs space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
-                Overall Assessment
-              </h3>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full border bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600">
-                INCONCLUSIVE
-              </span>
-            </div>
-
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              <strong>Insufficient analysis data to assess authenticity.</strong>
-            </p>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Detecting a face verifies camera visibility and landmark geometry, but does not prove genuine identity or lack of video manipulation. Full verification will be unlocked upon completing the rPPG and deepfake CNN stages.
-            </p>
           </section>
 
         </div>
