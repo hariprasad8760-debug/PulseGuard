@@ -10,6 +10,7 @@ from app.routes.temporal import router as temporal_router
 from app.routes.lip import router as lip_router
 from app.routes.gaze import router as gaze_router
 from app.routes.risk import router as risk_router
+from app.routes.screen import router as screen_router
 from app.routes.auth import router as auth_router
 
 api_router = APIRouter(prefix="/api")
@@ -23,6 +24,7 @@ api_router.include_router(temporal_router)
 api_router.include_router(lip_router)
 api_router.include_router(gaze_router)
 api_router.include_router(risk_router)
+api_router.include_router(screen_router)
 api_router.include_router(auth_router)
 
 __all__ = ["api_router"]

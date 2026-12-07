@@ -6,6 +6,7 @@ import CallControls from './CallControls';
 import PermissionModal from './PermissionModal';
 import SecurityPanel from './SecurityPanel';
 import SecurityIndicator from './SecurityIndicator';
+import ScreenAnalysisBar from './ScreenAnalysisBar';
 import {
   detectFaceFromFrame,
   analyzeRPPGSequence,
@@ -17,7 +18,9 @@ import {
   analyzeGazeSequence,
   resetGazeSession,
   assessRiskState,
-  resetRiskSession
+  resetRiskSession,
+  analyzeScreenFrame,
+  resetScreenSession
 } from '../services/api';
 import { getSocket } from '../services/socket';
 
@@ -153,6 +156,18 @@ export default function CallScreen({ roomData, onLeaveCall }) {
   const hiddenCanvasRef = useRef(null);
   const rppgCanvasRef = useRef(null);
   const isAnalyzingRef = useRef(false);
+
+  // Screen Analysis Selector & Single-Source Analyzer state
+  const [selectedScreenSourceId, setSelectedScreenSourceId] = useState(null);
+  const [selectedScreenMeta, setSelectedScreenMeta] = useState(null);
+  const [screenSelectionStatus, setScreenSelectionStatus] = useState(null);
+  const [screenAnalysisPhase, setScreenAnalysisPhase] = useState('idle');
+  const [screenAnalysisResult, setScreenAnalysisResult] = useState(null);
+  const screenVideoRef = useRef(null);
+  const screenCanvasRef = useRef(null);
+  const isScreenAnalyzingRef = useRef(false);
+  const screenLoopTokenRef = useRef(0);
+  const lastScreenNoticeSigRef = useRef('');
   
   // Choose which screen will be full screen: null (default grid) | 'local' | peerId
   const [focusedPeerId, setFocusedPeerId] = useState(null);
@@ -165,6 +180,9 @@ export default function CallScreen({ roomData, onLeaveCall }) {
   const {
     localStream,
     remotePeers, // Array of { peerId, peerName, stream }
+    localScreenShares,
+    availableScreenSources,
+    lastStoppedScreenId,
     participantCount,
     callStatus,
     statusMessage,
@@ -173,6 +191,8 @@ export default function CallScreen({ roomData, onLeaveCall }) {
     permissionError,
     toggleMicrophone,
     toggleCamera,
+    startScreenShare,
+    stopScreenShare,
     endCall,
     retryPermissions
   } = useWebRTC({
@@ -329,12 +349,298 @@ export default function CallScreen({ roomData, onLeaveCall }) {
     socket.on('user-left', handlePeerLeft);
     socket.emit('request-risk-state', { roomCode });
 
+    const pushScreenChangeNotice = (label, reason, statusText) => {
+      const sig = `${label}:${statusText}:${reason}`;
+      if (lastScreenNoticeSigRef.current === sig) return;
+      lastScreenNoticeSigRef.current = sig;
+
+      const noteId = `screen-${Date.now()}`;
+      const mappedLevel =
+        statusText === 'SCREEN UNAVAILABLE'
+          ? 'HIGH RISK'
+          : statusText === 'SCREEN SHARING STOPPED'
+          ? 'INCONCLUSIVE'
+          : 'LOW RISK';
+      setRiskNotifications((prev) =>
+        [
+          {
+            id: noteId,
+            participantName: 'Screen Analysis',
+            role: 'system',
+            riskLevel: mappedLevel,
+            reason,
+            timestamp: Date.now()
+          },
+          ...prev
+        ].slice(0, 3)
+      );
+      setTimeout(() => {
+        setRiskNotifications((prev) => prev.filter((item) => item.id !== noteId));
+      }, 6500);
+    };
+
+    const applyRemoteScreenSelection = (payload, announce = true) => {
+      if (!payload) {
+        setSelectedScreenSourceId(null);
+        setSelectedScreenMeta(null);
+        setScreenSelectionStatus(null);
+        setScreenAnalysisPhase('idle');
+        setScreenAnalysisResult(null);
+        return;
+      }
+      setSelectedScreenSourceId(payload.sourceId || null);
+      setSelectedScreenMeta(payload);
+      setScreenSelectionStatus(payload.statusLabel || null);
+
+      if (payload.statusLabel === 'SCREEN SHARING STOPPED') {
+        setScreenAnalysisPhase('stopped');
+        setScreenAnalysisResult(null);
+        if (announce && !isHost) {
+          pushScreenChangeNotice(payload.label, 'Shared screen sharing stopped.', 'SCREEN SHARING STOPPED');
+        }
+      } else if (payload.statusLabel === 'SCREEN UNAVAILABLE') {
+        setScreenAnalysisPhase('unavailable');
+        setScreenAnalysisResult(null);
+        if (announce && !isHost) {
+          pushScreenChangeNotice(payload.label, payload.reason || 'Selected screen became unavailable.', 'SCREEN UNAVAILABLE');
+        }
+      } else {
+        setScreenAnalysisPhase('analyzing');
+        if (announce && !isHost) {
+          pushScreenChangeNotice(
+            payload.label,
+            `Interviewer selected ${payload.label || 'shared screen'} for AI screen analysis.`,
+            'SCREEN SELECTED'
+          );
+        }
+      }
+    };
+
+    const handleScreenSelected = (payload) => {
+      applyRemoteScreenSelection(payload, true);
+    };
+
+    const handleScreenStatusUpdated = (payload) => {
+      if (!payload) return;
+      setSelectedScreenMeta((prev) => ({ ...(prev || {}), ...payload }));
+      if (payload.statusLabel) {
+        setScreenSelectionStatus(
+          payload.statusLabel === 'SCREEN UNAVAILABLE' || payload.statusLabel === 'SCREEN SHARING STOPPED'
+            ? payload.statusLabel
+            : 'SCREEN SELECTED'
+        );
+        if (payload.statusLabel === 'ANALYSIS ACTIVE') setScreenAnalysisPhase('active');
+        else if (payload.statusLabel === 'ANALYZING') setScreenAnalysisPhase('analyzing');
+        else if (payload.statusLabel === 'SCREEN UNAVAILABLE') setScreenAnalysisPhase('unavailable');
+        else if (payload.statusLabel === 'SCREEN SHARING STOPPED') setScreenAnalysisPhase('stopped');
+      }
+      if (payload.activityState) {
+        setScreenAnalysisResult({
+          status: 'success',
+          activity_state: payload.activityState,
+          visual_content_profile: payload.visualContentProfile,
+          unexpected_change_detected: payload.unexpectedChangeDetected
+        });
+      }
+    };
+
+    const handleScreenSnapshot = ({ selectedScreenAnalysis }) => {
+      if (selectedScreenAnalysis) {
+        applyRemoteScreenSelection(selectedScreenAnalysis, false);
+        if (selectedScreenAnalysis.statusLabel === 'ANALYSIS ACTIVE') {
+          setScreenAnalysisPhase('active');
+        }
+      }
+    };
+
+    socket.on('screen-analysis-selected', handleScreenSelected);
+    socket.on('screen-analysis-status-updated', handleScreenStatusUpdated);
+    socket.on('room-screen-snapshot', handleScreenSnapshot);
+    socket.emit('request-screen-state', { roomCode });
+
     return () => {
       socket.off('risk-assessment-updated', handlePeerRiskUpdate);
       socket.off('room-risk-snapshot', handleRoomSnapshot);
       socket.off('user-left', handlePeerLeft);
+      socket.off('screen-analysis-selected', handleScreenSelected);
+      socket.off('screen-analysis-status-updated', handleScreenStatusUpdated);
+      socket.off('room-screen-snapshot', handleScreenSnapshot);
     };
-  }, [roomCode]);
+  }, [isHost, roomCode]);
+
+  // Host (Interviewer) authoritative selection of which shared screen source to analyze
+  const handleSelectScreenSource = (sourceId) => {
+    if (!isHost) return;
+    screenLoopTokenRef.current += 1;
+    if (selectedScreenSourceId && selectedScreenSourceId !== sourceId) {
+      resetScreenSession(roomCode, selectedScreenSourceId);
+    }
+
+    const socket = getSocket();
+    if (!sourceId) {
+      setSelectedScreenSourceId(null);
+      setSelectedScreenMeta(null);
+      setScreenSelectionStatus(null);
+      setScreenAnalysisPhase('idle');
+      setScreenAnalysisResult(null);
+      if (socket) socket.emit('screen-analysis-select', { roomCode, sourceId: null });
+      return;
+    }
+
+    const found = availableScreenSources.find((s) => s.sourceId === sourceId);
+    setSelectedScreenSourceId(sourceId);
+    setScreenAnalysisResult(null);
+    if (!found) {
+      setSelectedScreenMeta({ sourceId, label: sourceId, active: false });
+      setScreenSelectionStatus('SCREEN UNAVAILABLE');
+      setScreenAnalysisPhase('unavailable');
+    } else {
+      setSelectedScreenMeta({ ...found, statusLabel: 'SCREEN SELECTED', active: true });
+      setScreenSelectionStatus('SCREEN SELECTED');
+      setScreenAnalysisPhase('analyzing');
+    }
+
+    if (socket) {
+      socket.emit('screen-analysis-select', { roomCode, sourceId });
+    }
+  };
+
+  // Controlled Single-Source AI Screen Analysis Loop (runs strictly for ONLY selectedScreenSourceId on Host/Interviewer)
+  const selectedLiveScreen =
+    availableScreenSources.find((s) => s.sourceId === selectedScreenSourceId) || null;
+
+  useEffect(() => {
+    const videoEl = screenVideoRef.current;
+
+    if (!isHost || !selectedScreenSourceId) {
+      screenLoopTokenRef.current += 1;
+      isScreenAnalyzingRef.current = false;
+      if (videoEl) videoEl.srcObject = null;
+      return;
+    }
+
+    const activeStream = selectedLiveScreen?.stream || null;
+    const videoTrack = activeStream?.getVideoTracks?.()?.[0] || null;
+
+    if (!activeStream || !videoTrack || videoTrack.readyState !== 'live') {
+      screenLoopTokenRef.current += 1;
+      isScreenAnalyzingRef.current = false;
+      if (videoEl) videoEl.srcObject = null;
+
+      if (lastStoppedScreenId === selectedScreenSourceId || screenSelectionStatus === 'SCREEN SHARING STOPPED') {
+        setScreenSelectionStatus('SCREEN SHARING STOPPED');
+        setScreenAnalysisPhase('stopped');
+        setScreenAnalysisResult(null);
+      } else {
+        setScreenSelectionStatus('SCREEN UNAVAILABLE');
+        setScreenAnalysisPhase('unavailable');
+        setScreenAnalysisResult(null);
+        const sock = getSocket();
+        if (sock) {
+          sock.emit('screen-analysis-status', {
+            roomCode,
+            sourceId: selectedScreenSourceId,
+            statusLabel: 'SCREEN UNAVAILABLE'
+          });
+        }
+      }
+      return;
+    }
+
+    const loopToken = ++screenLoopTokenRef.current;
+    if (videoEl && videoEl.srcObject !== activeStream) {
+      videoEl.srcObject = activeStream;
+      videoEl.play().catch(() => {});
+    }
+
+    const handleTrackEnded = () => {
+      if (loopToken !== screenLoopTokenRef.current) return;
+      screenLoopTokenRef.current += 1;
+      isScreenAnalyzingRef.current = false;
+      if (videoEl) videoEl.srcObject = null;
+      setScreenSelectionStatus('SCREEN SHARING STOPPED');
+      setScreenAnalysisPhase('stopped');
+      setScreenAnalysisResult(null);
+    };
+    videoTrack.addEventListener('ended', handleTrackEnded);
+
+    const runScreenCycle = async () => {
+      if (loopToken !== screenLoopTokenRef.current) return;
+      if (isScreenAnalyzingRef.current) return;
+      if (!screenVideoRef.current || !screenCanvasRef.current) return;
+      if (screenVideoRef.current.readyState < 2 || videoTrack.readyState !== 'live') return;
+
+      const vid = screenVideoRef.current;
+      const cvs = screenCanvasRef.current;
+      const ctx = cvs.getContext('2d');
+      if (!ctx || vid.videoWidth === 0 || vid.videoHeight === 0) return;
+
+      cvs.width = 480;
+      cvs.height = 270;
+      ctx.drawImage(vid, 0, 0, 480, 270);
+      const frameBase64 = cvs.toDataURL('image/jpeg', 0.65);
+
+      isScreenAnalyzingRef.current = true;
+      setScreenAnalysisPhase((prev) => (prev === 'idle' ? 'analyzing' : prev));
+
+      try {
+        const res = await analyzeScreenFrame({
+          session_id: roomCode,
+          source_id: selectedLiveScreen.sourceId,
+          source_label: selectedLiveScreen.label,
+          display_surface: selectedLiveScreen.displaySurface,
+          frame_base64: frameBase64,
+          timestamp_ms: Date.now()
+        });
+
+        if (loopToken !== screenLoopTokenRef.current) return;
+
+        if (res.success && res.data) {
+          setScreenAnalysisResult(res.data);
+          const nextPhase =
+            res.data.analysis_status_label === 'ANALYSIS ACTIVE'
+              ? 'active'
+              : res.data.analysis_status_label === 'SCREEN UNAVAILABLE'
+              ? 'unavailable'
+              : 'analyzing';
+          setScreenAnalysisPhase(nextPhase);
+
+          const sock = getSocket();
+          if (sock) {
+            sock.emit('screen-analysis-status', {
+              roomCode,
+              sourceId: selectedLiveScreen.sourceId,
+              statusLabel: res.data.analysis_status_label,
+              activityState: res.data.activity_state,
+              visualContentProfile: res.data.visual_content_profile,
+              unexpectedChangeDetected: res.data.unexpected_change_detected
+            });
+          }
+        } else {
+          setScreenAnalysisPhase('unavailable');
+        }
+      } catch (err) {
+        if (loopToken === screenLoopTokenRef.current) {
+          console.warn('Screen analysis cycle error:', err);
+          setScreenAnalysisPhase('unavailable');
+        }
+      } finally {
+        isScreenAnalyzingRef.current = false;
+      }
+    };
+
+    const initialTimer = setTimeout(runScreenCycle, 450);
+    const intervalId = setInterval(runScreenCycle, 1800);
+
+    return () => {
+      screenLoopTokenRef.current += 1;
+      clearTimeout(initialTimer);
+      clearInterval(intervalId);
+      videoTrack.removeEventListener('ended', handleTrackEnded);
+      isScreenAnalyzingRef.current = false;
+      if (videoEl) videoEl.srcObject = null;
+    };
+  }, [isHost, lastStoppedScreenId, roomCode, selectedLiveScreen, selectedScreenSourceId, screenSelectionStatus]);
 
   // Reset Step 5/6 buffers cleanly when participants join/leave or room changes
   useEffect(() => {
@@ -936,6 +1242,18 @@ export default function CallScreen({ roomData, onLeaveCall }) {
         </div>
       </div>
 
+      {/* Compact Dark SCREEN ANALYSIS Selector Bar directly under call header (zero video overlap) */}
+      <ScreenAnalysisBar
+        isHost={isHost}
+        availableSources={availableScreenSources}
+        selectedSourceId={selectedScreenSourceId}
+        selectedScreenMeta={selectedScreenMeta}
+        selectionStatus={screenSelectionStatus}
+        analysisPhase={screenAnalysisPhase}
+        analysisResult={screenAnalysisResult}
+        onSelectSource={handleSelectScreenSource}
+      />
+
       {/* Main Call Viewport (Auto-Adjusting Side-by-Side Layout) */}
       <div className="flex-1 flex flex-row overflow-hidden relative w-full h-full">
         {/* Non-disruptive Live Risk Change Notifications (Candidate & Interviewer) */}
@@ -1163,13 +1481,23 @@ export default function CallScreen({ roomData, onLeaveCall }) {
         <CallControls
           isMuted={isMuted}
           isCameraOff={isCameraOff}
+          sharedScreenCount={localScreenShares.length}
           onToggleMicrophone={toggleMicrophone}
           onToggleCamera={toggleCamera}
+          onShareScreen={startScreenShare}
+          onStopScreenShare={() => {
+            if (localScreenShares.some((s) => s.sourceId === selectedScreenSourceId)) {
+              setScreenSelectionStatus('SCREEN SHARING STOPPED');
+              setScreenAnalysisPhase('stopped');
+              setScreenAnalysisResult(null);
+            }
+            localScreenShares.forEach((share) => stopScreenShare(share.sourceId));
+          }}
           onEndCall={endCall}
         />
       </div>
 
-      {/* Hidden elements for background frame analysis */}
+      {/* Hidden elements for background camera & single-selected screen capture */}
       <video
         ref={hiddenVideoRef}
         autoPlay
@@ -1187,6 +1515,21 @@ export default function CallScreen({ roomData, onLeaveCall }) {
         ref={rppgCanvasRef}
         width={64}
         height={64}
+        style={{ display: 'none' }}
+        aria-hidden="true"
+      />
+      <video
+        ref={screenVideoRef}
+        autoPlay
+        playsInline
+        muted
+        style={{ display: 'none' }}
+        aria-hidden="true"
+      />
+      <canvas
+        ref={screenCanvasRef}
+        width={480}
+        height={270}
         style={{ display: 'none' }}
         aria-hidden="true"
       />

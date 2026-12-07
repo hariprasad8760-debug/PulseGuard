@@ -14,9 +14,15 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
 
   // Streams
   const [localStream, setLocalStream] = useState(null);
-  
+
   // Remote peers: Array of { peerId: string, peerName: string, stream: MediaStream }
   const [remotePeers, setRemotePeers] = useState([]);
+
+  // Shared screens: local user captures & remote peer screen streams
+  const [localScreenShares, setLocalScreenShares] = useState([]);
+  const [roomScreenSharesMeta, setRoomScreenSharesMeta] = useState([]);
+  const [remoteScreenShares, setRemoteScreenShares] = useState([]);
+  const [lastStoppedScreenId, setLastStoppedScreenId] = useState(null);
 
   // Call status
   const [callStatus, setCallStatus] = useState('requesting-media');
@@ -37,6 +43,32 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
   // Map of peerId -> peerName
   const peerNamesRef = useRef(new Map());
   const localStreamRef = useRef(null);
+
+  // Screen sharing refs (separate from camera/mic so ongoing video/audio call never breaks)
+  const localScreenSharesRef = useRef([]); // Array of local share objects
+  const screenSendersRef = useRef(new Map()); // sourceId -> Array<{ peerId, sender }>
+  const roomScreenMetaByStreamRef = useRef(new Map()); // streamId -> meta
+  const remoteCameraStreamIdsRef = useRef(new Map()); // peerId -> primary camera streamId
+  const remoteStreamsByIdRef = useRef(new Map()); // streamId -> MediaStream
+  const shareCounterRef = useRef(0);
+
+  const syncRemoteScreenShares = useCallback(() => {
+    const metaList = Array.from(roomScreenMetaByStreamRef.current.values());
+    const localIds = new Set(localScreenSharesRef.current.map((s) => s.sourceId));
+    const resolved = [];
+    metaList.forEach((meta) => {
+      if (localIds.has(meta.sourceId)) return;
+      const stream = meta.streamId ? remoteStreamsByIdRef.current.get(meta.streamId) : null;
+      if (stream) {
+        resolved.push({
+          ...meta,
+          stream,
+          isLocal: false
+        });
+      }
+    });
+    setRemoteScreenShares(resolved);
+  }, []);
 
   // 1. Acquire Local Media (Camera & Mic)
   const initLocalMedia = useCallback(async () => {
@@ -106,18 +138,40 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
     const pc = new RTCPeerConnection(ICE_SERVERS);
     peerConnectionsRef.current.set(targetPeerId, pc);
 
-    // Attach local stream tracks
+    // Attach local camera & mic tracks
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
         pc.addTrack(track, localStreamRef.current);
       });
     }
 
-    // Remote track arrived
+    // Attach any currently active local shared-screen tracks cleanly alongside camera
+    localScreenSharesRef.current.forEach((share) => {
+      if (share.track && share.stream && share.track.readyState === 'live') {
+        const sender = pc.addTrack(share.track, share.stream);
+        const list = screenSendersRef.current.get(share.sourceId) || [];
+        list.push({ peerId: targetPeerId, sender });
+        screenSendersRef.current.set(share.sourceId, list);
+      }
+    });
+
+    // Remote track arrived (separate camera stream vs shared-screen streams)
     pc.ontrack = (event) => {
       console.log(`[WebRTC] Remote track received from ${targetPeerId}:`, event.track.kind);
       if (event.streams && event.streams[0]) {
         const stream = event.streams[0];
+        remoteStreamsByIdRef.current.set(stream.id, stream);
+
+        const existingCamId = remoteCameraStreamIdsRef.current.get(targetPeerId);
+        const isKnownScreenStream = roomScreenMetaByStreamRef.current.has(stream.id);
+        const isAdditionalPeerStream = Boolean(existingCamId && existingCamId !== stream.id);
+
+        if (isKnownScreenStream || isAdditionalPeerStream) {
+          syncRemoteScreenShares();
+          return;
+        }
+
+        remoteCameraStreamIdsRef.current.set(targetPeerId, stream.id);
         setRemotePeers((prev) => {
           const name = peerNamesRef.current.get(targetPeerId) || targetPeerName || 'Participant';
           const existingIndex = prev.findIndex((p) => p.peerId === targetPeerId);
@@ -154,7 +208,7 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
     };
 
     return pc;
-  }, [roomCode, socket]);
+  }, [roomCode, socket, syncRemoteScreenShares]);
 
   // 2. Initiate Call to existing peer (sent by joining participant to each existing peer)
   const initiateOfferToPeer = useCallback(async (targetPeerId, targetPeerName) => {
@@ -298,6 +352,7 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       }
       iceCandidatesQueueRef.current.delete(disconnectedId);
       peerNamesRef.current.delete(disconnectedId);
+      remoteCameraStreamIdsRef.current.delete(disconnectedId);
 
       setRemotePeers((prev) => prev.filter((p) => p.peerId !== disconnectedId));
 
@@ -307,11 +362,30 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       }
     };
 
+    const handleScreenSharesUpdated = ({ screenShares }) => {
+      const nextMap = new Map();
+      (screenShares || []).forEach((item) => {
+        if (item && item.streamId) {
+          nextMap.set(item.streamId, item);
+        }
+      });
+      roomScreenMetaByStreamRef.current = nextMap;
+      setRoomScreenSharesMeta(screenShares || []);
+      syncRemoteScreenShares();
+    };
+
+    const handleRoomScreenSnapshot = ({ screenShares }) => {
+      handleScreenSharesUpdated({ screenShares });
+    };
+
     socket.on('user-joined', handleUserJoined);
     socket.on('offer', handleOffer);
     socket.on('answer', handleAnswer);
     socket.on('ice-candidate', handleIceCandidate);
     socket.on('user-left', handleUserLeft);
+    socket.on('screen-shares-updated', handleScreenSharesUpdated);
+    socket.on('room-screen-snapshot', handleRoomScreenSnapshot);
+    socket.emit('request-screen-state', { roomCode });
 
     return () => {
       socket.off('user-joined', handleUserJoined);
@@ -319,8 +393,10 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       socket.off('answer', handleAnswer);
       socket.off('ice-candidate', handleIceCandidate);
       socket.off('user-left', handleUserLeft);
+      socket.off('screen-shares-updated', handleScreenSharesUpdated);
+      socket.off('room-screen-snapshot', handleRoomScreenSnapshot);
     };
-  }, [getOrCreatePeerConnection, initLocalMedia, initiateOfferToPeer, roomCode, socket]);
+  }, [getOrCreatePeerConnection, initLocalMedia, initiateOfferToPeer, roomCode, socket, syncRemoteScreenShares]);
 
   // Initial media acquisition & join initiation
   useEffect(() => {
@@ -330,14 +406,18 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       const stream = await initLocalMedia();
       if (isCancelled || !stream) return;
 
-      // If joining user, emit join-room to get existingPeers
+      // If joining user, emit join-room with active auth token to get existingPeers
       if (!isHost) {
-        socket.emit('join-room', { roomCode, userName }, (response) => {
+        const token = localStorage.getItem('pg_auth_token') || '';
+        socket.emit('join-room', { roomCode, userName, token }, (response) => {
           if (response && response.success && response.existingPeers) {
             response.existingPeers.forEach((p) => {
               peerNamesRef.current.set(p.peerId, p.peerName);
               initiateOfferToPeer(p.peerId, p.peerName);
             });
+          } else if (response && (response.error === 'auth_required' || response.error === 'session_expired')) {
+            setPermissionError(response.message || 'Authentication required to join this call.');
+            setCallStatus('failed');
           }
         });
       }
@@ -347,10 +427,18 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
 
     return () => {
       isCancelled = true;
-      // Clean up all tracks on unmount
+      // Clean up all camera & shared-screen tracks on unmount
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((track) => track.stop());
       }
+      localScreenSharesRef.current.forEach((share) => {
+        try {
+          if (share.track) share.track.onended = null;
+          share.stream?.getTracks().forEach((t) => t.stop());
+        } catch (_) {}
+      });
+      localScreenSharesRef.current = [];
+      screenSendersRef.current.clear();
       peerConnectionsRef.current.forEach((pc) => {
         try { pc.close(); } catch (_) {}
       });
@@ -379,6 +467,142 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
     }
   }, []);
 
+  const renegotiateAllPeers = useCallback(async () => {
+    for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+      if (pc.signalingState === 'stable') {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          socket.emit('offer', { roomCode, targetId: peerId, offer });
+        } catch (err) {
+          console.warn(`[WebRTC] Renegotiation warning with ${peerId}:`, err);
+        }
+      }
+    }
+  }, [roomCode, socket]);
+
+  const stopScreenShare = useCallback(
+    async (sourceId) => {
+      const target = localScreenSharesRef.current.find((s) => s.sourceId === sourceId);
+      if (!target) return;
+
+      try {
+        if (target.track) target.track.onended = null;
+        target.stream?.getTracks().forEach((t) => t.stop());
+      } catch (_) {}
+
+      const senders = screenSendersRef.current.get(sourceId) || [];
+      senders.forEach(({ peerId, sender }) => {
+        const pc = peerConnectionsRef.current.get(peerId);
+        if (pc && pc.signalingState !== 'closed') {
+          try {
+            pc.removeTrack(sender);
+          } catch (_) {}
+        }
+      });
+      screenSendersRef.current.delete(sourceId);
+
+      setLastStoppedScreenId(sourceId);
+      localScreenSharesRef.current = localScreenSharesRef.current.filter((s) => s.sourceId !== sourceId);
+      setLocalScreenShares([...localScreenSharesRef.current]);
+
+      if (roomCode) {
+        socket.emit('screen-share-stopped', { roomCode, sourceId });
+      }
+      await renegotiateAllPeers();
+    },
+    [renegotiateAllPeers, roomCode, socket]
+  );
+
+  const startScreenShare = useCallback(async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      return { success: false, error: 'Screen sharing is not supported in this browser.' };
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { cursor: 'always' },
+        audio: false
+      });
+      const videoTrack = stream.getVideoTracks()[0];
+      if (!videoTrack) {
+        stream.getTracks().forEach((t) => t.stop());
+        return { success: false, error: 'No video track returned by screen selector.' };
+      }
+
+      shareCounterRef.current += 1;
+      const settings = typeof videoTrack.getSettings === 'function' ? videoTrack.getSettings() : {};
+      const displaySurface = settings.displaySurface || null;
+      const ownerId = socket.id || 'local';
+      const sourceId = `${ownerId}:${stream.id}:${videoTrack.id}`;
+      const surfaceFriendly =
+        displaySurface === 'monitor'
+          ? `Screen ${shareCounterRef.current}`
+          : displaySurface === 'window'
+          ? `Window ${shareCounterRef.current}`
+          : displaySurface === 'browser'
+          ? `Tab ${shareCounterRef.current}`
+          : `Screen ${shareCounterRef.current}`;
+      const label = `${surfaceFriendly}`;
+
+      const shareObj = {
+        sourceId,
+        ownerId,
+        ownerName: userName || 'Participant',
+        streamId: stream.id,
+        trackId: videoTrack.id,
+        label,
+        rawTrackLabel: videoTrack.label || null,
+        displaySurface,
+        width: settings.width || null,
+        height: settings.height || null,
+        stream,
+        track: videoTrack,
+        isLocal: true,
+        active: true
+      };
+
+      videoTrack.onended = () => {
+        stopScreenShare(sourceId);
+      };
+
+      localScreenSharesRef.current = [...localScreenSharesRef.current, shareObj];
+      setLocalScreenShares(localScreenSharesRef.current);
+
+      const senderList = [];
+      for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+        if (pc.signalingState !== 'closed') {
+          const sender = pc.addTrack(videoTrack, stream);
+          senderList.push({ peerId, sender });
+        }
+      }
+      screenSendersRef.current.set(sourceId, senderList);
+
+      if (roomCode) {
+        socket.emit('screen-share-started', {
+          roomCode,
+          source: {
+            sourceId: shareObj.sourceId,
+            ownerName: shareObj.ownerName,
+            streamId: shareObj.streamId,
+            trackId: shareObj.trackId,
+            label: shareObj.label,
+            displaySurface: shareObj.displaySurface,
+            width: shareObj.width,
+            height: shareObj.height
+          }
+        });
+      }
+      await renegotiateAllPeers();
+      return { success: true, source: shareObj };
+    } catch (err) {
+      if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+        return { success: false, cancelled: true };
+      }
+      console.warn('[WebRTC] Screen share error:', err);
+      return { success: false, error: err?.message || 'Unable to start screen sharing.' };
+    }
+  }, [renegotiateAllPeers, roomCode, socket, stopScreenShare, userName]);
+
   // Controls: End Call
   const endCall = useCallback(() => {
     console.log('[WebRTC] Ending call...');
@@ -386,6 +610,18 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       localStreamRef.current.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
     }
+    localScreenSharesRef.current.forEach((share) => {
+      try {
+        if (share.track) share.track.onended = null;
+        share.stream?.getTracks().forEach((t) => t.stop());
+        if (roomCode) socket.emit('screen-share-stopped', { roomCode, sourceId: share.sourceId });
+      } catch (_) {}
+    });
+    localScreenSharesRef.current = [];
+    screenSendersRef.current.clear();
+    setLocalScreenShares([]);
+    setRemoteScreenShares([]);
+    setRoomScreenSharesMeta([]);
     setLocalStream(null);
     setRemotePeers([]);
 
@@ -400,16 +636,27 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
     if (onCallEnded) {
       onCallEnded();
     }
-  }, [onCallEnded, socket]);
+  }, [onCallEnded, roomCode, socket]);
 
   // Retry media acquisition if permission was denied
   const retryPermissions = useCallback(async () => {
     await initLocalMedia();
   }, [initLocalMedia]);
 
+  // Merge available screen sources honestly from actual local captures + connected remote WebRTC screen shares
+  const availableScreenSources = [
+    ...localScreenShares,
+    ...remoteScreenShares
+  ];
+
   return {
     localStream,
     remotePeers, // Array of { peerId, peerName, stream }
+    localScreenShares,
+    remoteScreenShares,
+    roomScreenSharesMeta,
+    availableScreenSources,
+    lastStoppedScreenId,
     remoteStream: remotePeers[0]?.stream || null, // legacy alias
     peerName: remotePeers[0]?.peerName || null,   // legacy alias
     participantCount: 1 + remotePeers.length,     // total active participants (1 to 5)
@@ -420,6 +667,8 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
     permissionError,
     toggleMicrophone,
     toggleCamera,
+    startScreenShare,
+    stopScreenShare,
     endCall,
     retryPermissions
   };

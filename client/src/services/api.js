@@ -380,41 +380,159 @@ export async function resetRiskSession(sessionId, participantId = null) {
   }
 }
 
+export async function analyzeScreenFrame(payload) {
+  return postAiJson('/api/screen/analyze', payload, 8000, 'Screen analysis');
+}
+
+export async function resetScreenSession(sessionId, sourceId = null) {
+  try {
+    await fetch(`${API_BASE_URL}/api/screen/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId || 'default', source_id: sourceId })
+    });
+  } catch {
+    // Non-blocking cleanup failure
+  }
+}
+
+/**
+ * Stores authenticated user credentials and expiration cleanly in localStorage.
+ */
+export function saveAuthSession({ token, user, expiresAt = null }) {
+  if (!token || !user?.name) return;
+  localStorage.setItem('pg_auth_token', token);
+  localStorage.setItem('pg_user_name', user.name);
+  localStorage.setItem('pg_user_email', user.email || '');
+  localStorage.setItem('pg_user_role', user.role || 'Participant');
+  if (expiresAt) {
+    localStorage.setItem('pg_auth_expires_at', String(expiresAt));
+  } else {
+    localStorage.removeItem('pg_auth_expires_at');
+  }
+}
+
+/**
+ * Clears authentication session tokens locally.
+ */
+export function clearLocalAuthSession() {
+  localStorage.removeItem('pg_auth_token');
+  localStorage.removeItem('pg_user_name');
+  localStorage.removeItem('pg_user_email');
+  localStorage.removeItem('pg_user_role');
+  localStorage.removeItem('pg_auth_expires_at');
+}
+
 /**
  * Retrieves the currently authenticated user profile from local storage.
+ * Returns null (Guest Participant mode) if missing, guest token, or locally expired.
  *
- * @returns {{ name: string, email: string, role: string, token: string } | null}
+ * @returns {{ name: string, email: string, role: string, token: string, expiresAt?: number } | null}
  */
 export function getCurrentUser() {
   const token = localStorage.getItem('pg_auth_token');
   const name = localStorage.getItem('pg_user_name');
   const email = localStorage.getItem('pg_user_email');
   const role = localStorage.getItem('pg_user_role');
+  const expiresAtRaw = localStorage.getItem('pg_auth_expires_at');
 
-  if (!token || !name) {
+  if (!token || !name || token.startsWith('pg_guest_') || !token.startsWith('pg_sec_')) {
     return null;
   }
 
-  return { token, name, email: email || '', role: role || 'Participant' };
+  if (expiresAtRaw) {
+    const expiresAt = Number(expiresAtRaw);
+    if (!Number.isNaN(expiresAt) && Date.now() / 1000 >= expiresAt) {
+      clearLocalAuthSession();
+      return null;
+    }
+  }
+
+  return {
+    token,
+    name,
+    email: email || '',
+    role: role || 'Participant',
+    expiresAt: expiresAtRaw ? Number(expiresAtRaw) : null
+  };
 }
 
 /**
- * Clears authentication session tokens.
+ * Returns raw authentication token if currently valid.
+ */
+export function getAuthToken() {
+  return getCurrentUser()?.token || null;
+}
+
+/**
+ * Validates the current session token directly against FastAPI GET /api/auth/verify.
+ * Handles expired or revoked sessions by clearing local credentials cleanly.
+ */
+export async function verifyAuthSession() {
+  const user = getCurrentUser();
+  if (!user?.token) {
+    return { authenticated: false, expired: false, error: 'Not logged in' };
+  }
+
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/auth/verify`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${user.token}`,
+        Accept: 'application/json'
+      }
+    });
+
+    if (response.ok) {
+      const data = await response.json();
+      if (data?.authenticated && data?.user) {
+        saveAuthSession({ token: user.token, user: data.user, expiresAt: data.expires_at });
+        return { authenticated: true, user: { ...data.user, token: user.token, expiresAt: data.expires_at } };
+      }
+    }
+
+    if (response.status === 401) {
+      const errData = await response.json().catch(() => ({}));
+      const detail = errData?.detail || 'Session expired or invalid.';
+      clearLocalAuthSession();
+      return {
+        authenticated: false,
+        expired: detail.toLowerCase().includes('expired'),
+        error: detail
+      };
+    }
+
+    return { authenticated: true, user, unverified: true };
+  } catch {
+    // Keep existing local session only if transient network hiccup; backend room endpoints still guard real actions
+    return { authenticated: true, user, offlineCheck: true };
+  }
+}
+
+/**
+ * Clears authentication session tokens both on backend and locally.
  */
 export function logoutUser() {
-  localStorage.removeItem('pg_auth_token');
-  localStorage.removeItem('pg_user_name');
-  localStorage.removeItem('pg_user_email');
-  localStorage.removeItem('pg_user_role');
+  const token = localStorage.getItem('pg_auth_token');
+  if (token && token.startsWith('pg_sec_')) {
+    fetch(`${API_BASE_URL}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json'
+      }
+    }).catch(() => {});
+  }
+  clearLocalAuthSession();
 }
 
 /**
- * Returns whether a user session is active.
+ * Returns whether an authenticated (non-guest, non-expired) user session is active.
  *
  * @returns {boolean}
  */
 export function isAuthenticated() {
-  return Boolean(localStorage.getItem('pg_auth_token'));
+  return Boolean(getCurrentUser());
 }
 
 

@@ -17,9 +17,24 @@ import {
   LockKeyhole
 } from 'lucide-react';
 import BrandLogo from '../components/BrandLogo';
+import { API_BASE_URL, saveAuthSession } from '../services/api';
+import { refreshSocketAuth } from '../services/socket';
 
-export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleTheme, onGuestAccess }) {
-  const [mode, setMode] = useState('signin'); // 'signin' | 'signup'
+export default function LoginPage({
+  onLoginSuccess,
+  initialMode = 'signin',
+  onBackToHome,
+  theme = 'light',
+  onToggleTheme,
+  onGuestAccess
+}) {
+  const [mode, setMode] = useState(initialMode === 'signup' ? 'signup' : 'signin'); // 'signin' | 'signup'
+
+  useEffect(() => {
+    setMode(initialMode === 'signup' ? 'signup' : 'signin');
+    setErrorMessage('');
+    setSuccessMessage('');
+  }, [initialMode]);
 
   // Sign In Form State
   const [signInEmail, setSignInEmail] = useState('');
@@ -92,46 +107,29 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
     setIsLoading(true);
 
     try {
-      let userData = null;
-      try {
-        const res = await fetch('http://localhost:8000/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password: signInPassword })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          userData = {
-            name: data.user.name,
-            email: data.user.email,
-            role: data.user.role || 'Participant',
-            token: data.token
-          };
-        } else {
-          const errData = await res.json().catch(() => ({}));
-          setErrorMessage(errData.detail || 'Invalid email or password.');
-          setIsLoading(false);
-          return;
-        }
-      } catch (_) {
-        // Fallback for standalone/offline operation
+      const res = await fetch(`${API_BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password: signInPassword })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.token) {
+        setErrorMessage(data?.detail || 'Invalid email or password. Please verify your credentials.');
+        setIsLoading(false);
+        return;
       }
 
-      if (!userData) {
-        const localName = email.split('@')[0];
-        const formattedName = localName.replace(/[._]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-        userData = {
-          name: formattedName || 'PulseGuard User',
-          email,
-          role: 'Participant',
-          token: 'pg_sec_' + Math.random().toString(36).substring(2)
-        };
-      }
+      const userData = {
+        name: data.user.name,
+        email: data.user.email,
+        role: data.user.role || 'Participant',
+        token: data.token,
+        expiresAt: data.expires_at || null
+      };
 
-      localStorage.setItem('pg_auth_token', userData.token);
-      localStorage.setItem('pg_user_name', userData.name);
-      localStorage.setItem('pg_user_email', userData.email);
-      localStorage.setItem('pg_user_role', userData.role);
+      saveAuthSession({ token: userData.token, user: userData, expiresAt: userData.expiresAt });
+      refreshSocketAuth();
 
       setSuccessMessage(`Sign in verified. Welcome back, ${userData.name}!`);
 
@@ -141,7 +139,7 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
         }
       }, 250);
     } catch (err) {
-      setErrorMessage('Unable to sign in. Please verify your connection.');
+      setErrorMessage('Unable to reach authentication server. Please verify the backend service is running.');
     } finally {
       setIsLoading(false);
     }
@@ -180,44 +178,34 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
     setIsLoading(true);
 
     try {
-      let userData = null;
-      try {
-        const res = await fetch('http://localhost:8000/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name,
-            email,
-            password: signUpPassword,
-            role: 'Participant'
-          })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          userData = {
-            name: data.user.name,
-            email: data.user.email,
-            role: data.user.role || 'Participant',
-            token: data.token
-          };
-        }
-      } catch (_) {
-        // Fallback for standalone/offline operation
-      }
-
-      if (!userData) {
-        userData = {
+      const res = await fetch(`${API_BASE_URL}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
           name,
           email,
-          role: 'Participant',
-          token: 'pg_sec_' + Math.random().toString(36).substring(2)
-        };
+          password: signUpPassword,
+          role: 'Participant'
+        })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.token) {
+        setErrorMessage(data?.detail || 'Unable to register account. Please verify your details.');
+        setIsLoading(false);
+        return;
       }
 
-      localStorage.setItem('pg_auth_token', userData.token);
-      localStorage.setItem('pg_user_name', userData.name);
-      localStorage.setItem('pg_user_email', userData.email);
-      localStorage.setItem('pg_user_role', userData.role);
+      const userData = {
+        name: data.user.name,
+        email: data.user.email,
+        role: data.user.role || 'Participant',
+        token: data.token,
+        expiresAt: data.expires_at || null
+      };
+
+      saveAuthSession({ token: userData.token, user: userData, expiresAt: userData.expiresAt });
+      refreshSocketAuth();
 
       setSuccessMessage(`Account created successfully! Welcome, ${userData.name}.`);
 
@@ -227,7 +215,7 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
         }
       }, 250);
     } catch (err) {
-      setErrorMessage('Unable to complete registration. Please try again.');
+      setErrorMessage('Unable to reach registration server. Please verify the backend service is running.');
     } finally {
       setIsLoading(false);
     }
@@ -371,9 +359,14 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
       
       {/* Top Header Bar */}
       <header className="w-full max-w-7xl mx-auto px-6 sm:px-8 lg:px-12 py-5 flex items-center justify-between">
-        <div className="flex items-center">
+        <button
+          type="button"
+          onClick={() => (onBackToHome || onGuestAccess) && (onBackToHome ? onBackToHome() : onGuestAccess())}
+          className="flex items-center cursor-pointer focus:outline-none"
+          aria-label="Back to PulseGuard Home"
+        >
           <BrandLogo size="lg" />
-        </div>
+        </button>
 
         {/* Theme Toggle Button */}
         {onToggleTheme && (
@@ -431,15 +424,15 @@ export default function LoginPage({ onLoginSuccess, theme = 'light', onToggleThe
               Connect in real time while PulseGuard AI prepares to verify liveness, detect manipulation, and protect video communication.
             </p>
 
-            {/* Guest Access Link */}
-            {onGuestAccess && (
+            {/* Guest Access / Return to Public Landing Link */}
+            {(onBackToHome || onGuestAccess) && (
               <div className="pt-2">
                 <button
                   type="button"
-                  onClick={onGuestAccess}
+                  onClick={() => (onBackToHome ? onBackToHome() : onGuestAccess())}
                   className="inline-flex items-center space-x-2 text-xs sm:text-sm font-semibold text-deepsea-800 dark:text-sky-400 hover:underline cursor-pointer"
                 >
-                  <span>Explore platform as guest participant</span>
+                  <span>Continue browsing as Guest Participant</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </div>

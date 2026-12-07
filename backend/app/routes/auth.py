@@ -2,11 +2,13 @@
 import random
 import secrets
 import time
-from fastapi import APIRouter, HTTPException, status
+from typing import Optional
+from fastapi import APIRouter, Header, HTTPException, Query, status
 from app.schemas.auth import (
     LoginRequest,
     RegisterRequest,
     AuthResponse,
+    SessionVerifyResponse,
     UserProfile,
     ForgotPasswordRequest,
     ForgotPasswordResponse,
@@ -43,6 +45,61 @@ OTP_STORE: dict = {}
 # Granted only after OTP is verified; valid for 15 minutes.
 VERIFIED_TOKENS: dict = {}
 
+# ── Active authenticated session tokens: token -> session dict ────────────
+SESSION_TTL_SECONDS = 86400  # 24 hours
+ACTIVE_SESSIONS: dict = {}
+
+
+def _issue_session_token(name: str, email: str, role: str, ttl_seconds: int = SESSION_TTL_SECONDS) -> tuple[str, float]:
+    """Create and persist an authenticated session token with expiration."""
+    now = time.time()
+    expires_at = now + ttl_seconds
+    token = f"pg_sec_{secrets.token_hex(16)}"
+    ACTIVE_SESSIONS[token] = {
+        "name": name,
+        "email": email,
+        "role": role,
+        "created_at": now,
+        "expires_at": expires_at,
+    }
+    return token, expires_at
+
+
+def _extract_bearer_token(authorization: Optional[str], query_token: Optional[str] = None) -> Optional[str]:
+    if authorization:
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+        return authorization.strip()
+    if query_token:
+        return query_token.strip()
+    return None
+
+
+def validate_session_token(token: Optional[str]) -> dict:
+    """Validate an active session token and reject missing/expired sessions cleanly."""
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Please log in.",
+        )
+
+    session = ACTIVE_SESSIONS.get(token)
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or logged-out session. Please log in again.",
+        )
+
+    if time.time() > session["expires_at"]:
+        ACTIVE_SESSIONS.pop(token, None)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired. Please log in again.",
+        )
+
+    return session
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # LOGIN
@@ -76,11 +133,12 @@ async def login(credentials: LoginRequest):
         display_name = local_name.replace(".", " ").title()
         user_role = "Examiner / Call Host"
 
-    token = f"pg_sec_{secrets.token_hex(16)}"
+    token, expires_at = _issue_session_token(display_name, credentials.email, user_role)
     return AuthResponse(
         status="success",
         token=token,
         user=UserProfile(name=display_name, email=credentials.email, role=user_role),
+        expires_at=expires_at,
         message=f"Welcome back, {display_name}!",
     )
 
@@ -103,15 +161,57 @@ async def register(payload: RegisterRequest):
         "role": payload.role,
         "password": payload.password,
     }
-    token = f"pg_sec_{secrets.token_hex(16)}"
+    clean_name = payload.name.strip()
+    token, expires_at = _issue_session_token(clean_name, payload.email, payload.role)
     return AuthResponse(
         status="success",
         token=token,
         user=UserProfile(
-            name=payload.name.strip(), email=payload.email, role=payload.role
+            name=clean_name, email=payload.email, role=payload.role
         ),
-        message=f"Account created successfully for {payload.name}!",
+        expires_at=expires_at,
+        message=f"Account created successfully for {clean_name}!",
     )
+
+
+@router.get(
+    "/verify",
+    response_model=SessionVerifyResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Verify Active Authentication Session",
+    description="Validates Bearer token against active backend sessions and rejects expired tokens.",
+)
+async def verify_session(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+):
+    raw_token = _extract_bearer_token(authorization, token)
+    session = validate_session_token(raw_token)
+    return SessionVerifyResponse(
+        status="ok",
+        authenticated=True,
+        user=UserProfile(
+            name=session["name"],
+            email=session["email"],
+            role=session["role"],
+        ),
+        expires_at=session["expires_at"],
+    )
+
+
+@router.post(
+    "/logout",
+    status_code=status.HTTP_200_OK,
+    summary="Logout & Invalidate Session Token",
+    description="Revokes the active authentication token immediately.",
+)
+async def logout_session(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+):
+    raw_token = _extract_bearer_token(authorization, token)
+    revoked = bool(raw_token and ACTIVE_SESSIONS.pop(raw_token, None))
+    return {"status": "ok", "revoked": revoked}
 
 
 # ─────────────────────────────────────────────────────────────────────────

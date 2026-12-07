@@ -13,7 +13,14 @@ export function getSocket() {
       autoConnect: true,
       transports: ['websocket', 'polling'],
       reconnectionAttempts: 5,
-      reconnectionDelay: 1000
+      reconnectionDelay: 1000,
+      auth: (cb) => {
+        try {
+          cb({ token: localStorage.getItem('pg_auth_token') || '' });
+        } catch {
+          cb({ token: '' });
+        }
+      }
     });
 
     socket.on('connect', () => {
@@ -32,4 +39,12 @@ export function disconnectSocket() {
     socket.disconnect();
     socket = null;
   }
+}
+
+export function refreshSocketAuth() {
+  if (socket) {
+    socket.disconnect();
+    socket = null;
+  }
+  return getSocket();
 }

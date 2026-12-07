@@ -8,17 +8,43 @@ import SettingsPage from './pages/SettingsPage';
 import LoginPage from './pages/LoginPage';
 import CallScreen from './components/CallScreen';
 import PostLoginSplash from './components/PostLoginSplash';
-import { getCurrentUser, logoutUser } from './services/api';
+import { getCurrentUser, logoutUser, verifyAuthSession } from './services/api';
+import { refreshSocketAuth } from './services/socket';
 
 export default function App() {
-  const [currentPage, setCurrentPage] = useState('home'); // 'home' | 'security' | 'how-it-works' | 'about' | 'settings' | 'login'
+  const [currentPage, setCurrentPage] = useState('home'); // 'home' | 'security' | 'how-it-works' | 'about' | 'settings' | 'login' | 'register'
   const [currentScreen, setCurrentScreen] = useState('page'); // 'page' | 'call'
   const [roomData, setRoomData] = useState(null); // { roomCode, userName, isHost }
   
-  // Authenticated user state
+  // Authenticated user state (null = Guest Participant mode)
   const [currentUser, setCurrentUser] = useState(() => getCurrentUser());
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState(false);
   // Post-login black splash intro overlay (< 4s total transition)
   const [showPostLoginSplash, setShowPostLoginSplash] = useState(false);
+
+  // Validate active session against backend /api/auth/verify on startup and periodically
+  useEffect(() => {
+    let active = true;
+    const syncSession = async () => {
+      if (!getCurrentUser()) return;
+      const res = await verifyAuthSession();
+      if (!active) return;
+      if (!res.authenticated) {
+        setCurrentUser(null);
+        setSessionExpiredNotice(Boolean(res.expired));
+        setRoomData(null);
+        setCurrentScreen('page');
+        refreshSocketAuth();
+      }
+    };
+
+    syncSession();
+    const interval = setInterval(syncSession, 60000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   // Theme state ('light' | 'dark')
   const [theme, setTheme] = useState(() => localStorage.getItem('pg_theme') || 'light');
@@ -37,6 +63,10 @@ export default function App() {
   };
 
   const handleEnterRoom = (data) => {
+    if (!getCurrentUser()) {
+      setCurrentPage('login');
+      return;
+    }
     setRoomData(data);
     setCurrentScreen('call');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -63,38 +93,47 @@ export default function App() {
   };
 
   const handleLoginSuccess = (userData) => {
+    setSessionExpiredNotice(false);
     setShowPostLoginSplash(true);
     setCurrentUser(userData);
     setCurrentPage('home');
+    refreshSocketAuth();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleLogout = () => {
     setShowPostLoginSplash(false);
+    setSessionExpiredNotice(false);
     logoutUser();
     setCurrentUser(null);
+    setRoomData(null);
+    setCurrentScreen('page');
     setCurrentPage('home');
+    refreshSocketAuth();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const isInCall = currentScreen === 'call';
+  const handleSessionExpired = (expired = true) => {
+    logoutUser();
+    setCurrentUser(null);
+    setSessionExpiredNotice(Boolean(expired));
+    setRoomData(null);
+    setCurrentScreen('page');
+    refreshSocketAuth();
+  };
 
-  // Standalone Individual Login Page (gates the application until logged in)
-  if (!currentUser) {
+  const isInCall = currentScreen === 'call';
+  const isAuthPage = !currentUser && (currentPage === 'login' || currentPage === 'register');
+
+  // Dedicated Login / Register View when Guest selects Login or Register
+  if (isAuthPage) {
     return (
       <LoginPage
+        initialMode={currentPage === 'register' ? 'signup' : 'signin'}
         onLoginSuccess={handleLoginSuccess}
+        onBackToHome={() => handleNavigate('home')}
         theme={theme}
         onToggleTheme={handleToggleTheme}
-        onGuestAccess={() => {
-          const guestUser = {
-            name: 'Guest User',
-            email: 'guest@pulseguard.ai',
-            role: 'Participant',
-            token: 'pg_guest_' + Math.random().toString(36).substring(2)
-          };
-          handleLoginSuccess(guestUser);
-        }}
       />
     );
   }
@@ -123,7 +162,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className={`flex-1 flex flex-col ${isInCall ? 'overflow-hidden' : ''}`}>
-        {isInCall && roomData ? (
+        {isInCall && roomData && currentUser ? (
           /* CallScreen takes 100% of the viewport with its own compact internal call bar */
           <CallScreen
             roomData={roomData}
@@ -132,10 +171,13 @@ export default function App() {
         ) : (
           <>
             {currentPage === 'home' && (
-              <HomePage 
-                onEnterRoom={handleEnterRoom} 
+              <HomePage
+                onEnterRoom={handleEnterRoom}
                 currentUser={currentUser}
-                onRequireLogin={handleLogout}
+                onRequireLogin={() => handleNavigate('login')}
+                onRequireRegister={() => handleNavigate('register')}
+                onSessionExpired={handleSessionExpired}
+                sessionExpiredNotice={sessionExpiredNotice}
               />
             )}
             {currentPage === 'how-it-works' && (

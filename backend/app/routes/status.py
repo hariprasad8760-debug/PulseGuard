@@ -9,7 +9,8 @@ from app.services import (
     temporal_service,
     lip_analysis_service,
     eye_gaze_service,
-    risk_engine
+    risk_engine,
+    screen_analysis_service
 )
 
 router = APIRouter(tags=["Status"])
@@ -41,6 +42,7 @@ async def get_status() -> StatusResponse:
             temporal_analysis=temporal_service.get_status(),
             lip_analysis=lip_analysis_service.get_status(),
             eye_gaze=eye_gaze_service.get_status(),
-            risk_assessment=risk_engine.get_status()
+            risk_assessment=risk_engine.get_status(),
+            screen_analysis=screen_analysis_service.get_status()
         )
     )

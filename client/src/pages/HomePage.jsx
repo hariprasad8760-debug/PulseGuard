@@ -6,9 +6,10 @@ import {
   Mic, Layers
 } from 'lucide-react';
 import { getSocket } from '../services/socket';
+import LoginRequiredModal from '../components/LoginRequiredModal';
 
 // ─── Create Room Inline Card ──────────────────────────────────────────────────
-function CreateRoomCard({ onRoomCreated, isGuest = false, onGuestBlocked }) {
+function CreateRoomCard({ onRoomCreated, authToken = '', onAuthRejected }) {
   const [step, setStep] = useState(1);
   const [userName, setUserName] = useState('');
   const [maxParticipants, setMaxParticipants] = useState(5);
@@ -19,8 +20,8 @@ function CreateRoomCard({ onRoomCreated, isGuest = false, onGuestBlocked }) {
 
   const handleContinue = (e) => {
     e?.preventDefault();
-    if (isGuest && onGuestBlocked) {
-      onGuestBlocked();
+    if (!authToken) {
+      onAuthRejected && onAuthRejected('create');
       return;
     }
     const name = userName.trim();
@@ -28,10 +29,17 @@ function CreateRoomCard({ onRoomCreated, isGuest = false, onGuestBlocked }) {
     setError('');
     setIsLoading(true);
     const socket = getSocket();
-    socket.emit('create-room', { userName: name, maxParticipants }, (res) => {
+    socket.emit('create-room', { userName: name, maxParticipants, token: authToken }, (res) => {
       setIsLoading(false);
-      if (res?.success) { setGeneratedCode(res.roomCode); setStep(2); }
-      else setError(res?.message || 'Failed to create room. Please check server connection.');
+      if (res?.success) {
+        setGeneratedCode(res.roomCode);
+        setStep(2);
+      } else if (res?.error === 'auth_required' || res?.error === 'session_expired') {
+        setError(res?.message || 'Authentication required.');
+        onAuthRejected && onAuthRejected('create', res.error === 'session_expired');
+      } else {
+        setError(res?.message || 'Failed to create room. Please check server connection.');
+      }
     });
   };
 
@@ -137,8 +145,8 @@ function CreateRoomCard({ onRoomCreated, isGuest = false, onGuestBlocked }) {
             <button onClick={reset} className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer">Back</button>
             <button 
               onClick={() => {
-                if (isGuest && onGuestBlocked) {
-                  onGuestBlocked();
+                if (!authToken) {
+                  onAuthRejected && onAuthRejected('create');
                   return;
                 }
                 onRoomCreated({ roomCode: generatedCode, userName: userName.trim(), isHost: true, maxParticipants });
@@ -155,7 +163,7 @@ function CreateRoomCard({ onRoomCreated, isGuest = false, onGuestBlocked }) {
 }
 
 // ─── Join Room Inline Card ────────────────────────────────────────────────────
-function JoinRoomCard({ onRoomJoined, isGuest = false, onGuestBlocked }) {
+function JoinRoomCard({ onRoomJoined, authToken = '', onAuthRejected }) {
   const [userName, setUserName] = useState('');
   const [roomCode, setRoomCode] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -163,8 +171,8 @@ function JoinRoomCard({ onRoomJoined, isGuest = false, onGuestBlocked }) {
 
   const handleJoin = (e) => {
     e?.preventDefault();
-    if (isGuest && onGuestBlocked) {
-      onGuestBlocked();
+    if (!authToken) {
+      onAuthRejected && onAuthRejected('join');
       return;
     }
     const name = userName.trim();
@@ -174,7 +182,7 @@ function JoinRoomCard({ onRoomJoined, isGuest = false, onGuestBlocked }) {
     setError('');
     setIsLoading(true);
     const socket = getSocket();
-    socket.emit('join-room', { roomCode: code, userName: name }, (res) => {
+    socket.emit('join-room', { roomCode: code, userName: name, token: authToken }, (res) => {
       setIsLoading(false);
       if (res?.success) { 
         onRoomJoined({ 
@@ -184,8 +192,10 @@ function JoinRoomCard({ onRoomJoined, isGuest = false, onGuestBlocked }) {
           peer: res.peer,
           maxParticipants: res.maxParticipants || 5
         }); 
-      }
-      else {
+      } else if (res?.error === 'auth_required' || res?.error === 'session_expired') {
+        setError(res?.message || 'Authentication required.');
+        onAuthRejected && onAuthRejected('join', res.error === 'session_expired');
+      } else {
         if (res?.error === 'room_full') setError(res?.message || 'This room is already full (maximum 5 participants).');
         else if (res?.error === 'invalid_code') setError('Invalid room code. Please check and try again.');
         else setError(res?.message || 'Invalid room code. Please check and try again.');
@@ -275,12 +285,26 @@ function FeatureCard({ icon: Icon, title, description, badge, color = 'deepsea' 
 }
 
 // ─── HomePage ─────────────────────────────────────────────────────────────────
-export default function HomePage({ onEnterRoom, currentUser = null, onRequireLogin }) {
-  const [showGuestLockModal, setShowGuestLockModal] = useState(false);
-  const isGuest = Boolean(currentUser?.isGuest);
+export default function HomePage({
+  onEnterRoom,
+  currentUser = null,
+  onRequireLogin,
+  onRequireRegister,
+  onSessionExpired,
+  sessionExpiredNotice = false
+}) {
+  const [loginModalAction, setLoginModalAction] = useState(null); // null | 'create' | 'join'
+  const [modalSessionExpired, setModalSessionExpired] = useState(false);
+  const isAuthenticatedUser = Boolean(currentUser && currentUser.token && !currentUser.isGuest);
 
-  const handleGuestBlock = () => {
-    setShowGuestLockModal(true);
+  const openLoginModal = (actionType, expired = false) => {
+    setModalSessionExpired(Boolean(expired || sessionExpiredNotice));
+    setLoginModalAction(actionType);
+  };
+
+  const handleBackendAuthRejection = (attemptedAction, expired = false) => {
+    if (onSessionExpired) onSessionExpired(expired);
+    openLoginModal(attemptedAction, expired);
   };
 
   return (
@@ -303,23 +327,25 @@ export default function HomePage({ onEnterRoom, currentUser = null, onRequireLog
           </p>
 
           <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-4">
-            {isGuest ? (
+            {!isAuthenticatedUser ? (
               <>
                 <button
                   type="button"
-                  onClick={handleGuestBlock}
+                  onClick={() => openLoginModal('create')}
                   className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-deepsea-800 dark:bg-deepsea-700 hover:bg-deepsea-900 dark:hover:bg-deepsea-600 text-white font-bold text-sm shadow-lg shadow-deepsea-800/20 flex items-center justify-center space-x-2 transition-all cursor-pointer"
                 >
                   <Video className="w-4 h-4" />
-                  <span>Create Secure Room</span>
+                  <span>Create Room</span>
+                  <Lock className="w-3.5 h-3.5 text-sky-300" aria-label="Login required" />
                 </button>
                 <button
                   type="button"
-                  onClick={handleGuestBlock}
+                  onClick={() => openLoginModal('join')}
                   className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-deepsea-800 dark:border-sky-500 text-deepsea-800 dark:text-sky-300 hover:bg-deepsea-50 dark:hover:bg-slate-800 font-bold text-sm flex items-center justify-center space-x-2 transition-all cursor-pointer"
                 >
                   <Users className="w-4 h-4" />
-                  <span>Join Secure Room</span>
+                  <span>Join Room</span>
+                  <Lock className="w-3.5 h-3.5 text-deepsea-600 dark:text-sky-400" aria-label="Login required" />
                 </button>
               </>
             ) : (
@@ -327,12 +353,12 @@ export default function HomePage({ onEnterRoom, currentUser = null, onRequireLog
                 <a href="#secure-room"
                   className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-deepsea-800 dark:bg-deepsea-700 hover:bg-deepsea-900 dark:hover:bg-deepsea-600 text-white font-bold text-sm shadow-lg shadow-deepsea-800/20 flex items-center justify-center space-x-2 transition-all cursor-pointer">
                   <Video className="w-4 h-4" />
-                  <span>Create Secure Room</span>
+                  <span>Create Room</span>
                 </a>
                 <a href="#secure-room"
                   className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-deepsea-800 dark:border-sky-500 text-deepsea-800 dark:text-sky-300 hover:bg-deepsea-50 dark:hover:bg-slate-800 font-bold text-sm flex items-center justify-center space-x-2 transition-all cursor-pointer">
                   <Users className="w-4 h-4" />
-                  <span>Join Secure Room</span>
+                  <span>Join Room</span>
                 </a>
               </>
             )}
@@ -390,67 +416,106 @@ export default function HomePage({ onEnterRoom, currentUser = null, onRequireLog
             <h2 className="text-2xl sm:text-3xl font-bold text-deepsea-900 dark:text-white">Start a Secure Session</h2>
             <p className="mt-2 text-slate-600 dark:text-slate-400 text-sm max-w-xl mx-auto">Create or join a private room for a real-time video call with up to 5 participants.</p>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            <CreateRoomCard 
-              onRoomCreated={onEnterRoom} 
-              isGuest={isGuest} 
-              onGuestBlocked={handleGuestBlock} 
-            />
-            <JoinRoomCard 
-              onRoomJoined={onEnterRoom} 
-              isGuest={isGuest} 
-              onGuestBlocked={handleGuestBlock} 
-            />
-          </div>
+          {!isAuthenticatedUser ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {/* Locked Create Room Card for Guest Participants */}
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-card p-6 sm:p-8 flex flex-col justify-between space-y-5">
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center space-x-3">
+                      <div className="w-11 h-11 rounded-xl bg-deepsea-900 dark:bg-deepsea-800 flex items-center justify-center shadow-md">
+                        <Video className="w-5 h-5 text-sky-400" />
+                      </div>
+                      <div>
+                        <h3 className="text-lg font-bold text-deepsea-900 dark:text-white">Create Room</h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">Host an authenticated session</p>
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center space-x-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                      <Lock className="w-3 h-3" />
+                      <span>Locked</span>
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Sign in to your PulseGuard AI account to generate a private room code and configure participant capacity.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => openLoginModal('create')}
+                  className="w-full py-3 rounded-xl bg-deepsea-800 dark:bg-deepsea-700 hover:bg-deepsea-900 dark:hover:bg-deepsea-600 text-white font-semibold text-sm flex items-center justify-center space-x-2 shadow-md transition-all cursor-pointer"
+                >
+                  <Lock className="w-4 h-4 text-sky-300" />
+                  <span>Create Room</span>
+                </button>
+              </div>
+
+              {/* Locked Join Room Card for Guest Participants */}
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-card p-6 sm:p-8 flex flex-col justify-between space-y-5">
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center space-x-3">
+                      <div className="w-11 h-11 rounded-xl bg-sky-50 dark:bg-slate-800 border border-sky-100 dark:border-slate-700 flex items-center justify-center">
+                        <Users className="w-5 h-5 text-deepsea-800 dark:text-sky-400" />
+                      </div>
+                      <div>
+                        <h3 className="text-lg font-bold text-deepsea-900 dark:text-white">Join Room</h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">Connect as authenticated participant</p>
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center space-x-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                      <Lock className="w-3 h-3" />
+                      <span>Locked</span>
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Authentication is required before entering a room code or connecting to a live video call.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => openLoginModal('join')}
+                  className="w-full py-3 rounded-xl bg-white dark:bg-slate-800 border-2 border-deepsea-800 dark:border-sky-500 text-deepsea-800 dark:text-sky-300 hover:bg-deepsea-50 dark:hover:bg-slate-700 font-semibold text-sm flex items-center justify-center space-x-2 shadow-xs transition-all cursor-pointer"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>Join Room</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <CreateRoomCard
+                onRoomCreated={onEnterRoom}
+                authToken={currentUser?.token}
+                onAuthRejected={handleBackendAuthRejection}
+              />
+              <JoinRoomCard
+                onRoomJoined={onEnterRoom}
+                authToken={currentUser?.token}
+                onAuthRejected={handleBackendAuthRejection}
+              />
+            </div>
+          )}
         </div>
       </section>
 
-      {/* ─── CENTER-SCREEN MODAL: GUEST HAS ONLY SEE PRIVILEGE ─── */}
-      {showGuestLockModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-md p-4 animate-fadeIn">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-8 sm:p-10 max-w-md w-full shadow-2xl text-center space-y-5 animate-scaleUp">
-            
-            {/* Lock Symbol Icon */}
-            <div className="w-20 h-20 rounded-3xl bg-amber-50 dark:bg-amber-950/70 border-2 border-amber-300 dark:border-amber-700/80 flex items-center justify-center text-amber-600 dark:text-amber-400 mx-auto shadow-lg shadow-amber-500/10">
-              <Lock className="w-10 h-10" />
-            </div>
-
-            {/* Title & Description */}
-            <div className="space-y-2">
-              <h3 className="text-xl sm:text-2xl font-extrabold text-deepsea-900 dark:text-white tracking-tight">
-                Guest Access — View Privilege Only
-              </h3>
-              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Guest accounts have view-only privileges. Please sign in or create an account to start, host, or join secure video calls.
-              </p>
-            </div>
-
-            {/* Action Buttons in Same Popup */}
-            <div className="space-y-3 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowGuestLockModal(false);
-                  if (onRequireLogin) onRequireLogin();
-                }}
-                className="w-full py-3.5 px-5 rounded-2xl bg-deepsea-800 hover:bg-deepsea-900 dark:bg-sky-600 dark:hover:bg-sky-500 text-white font-bold text-sm shadow-lg flex items-center justify-center space-x-2 transition-all cursor-pointer active:scale-[0.99]"
-              >
-                <LogIn className="w-4 h-4" />
-                <span>Log In to Continue Video Call</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowGuestLockModal(false)}
-                className="w-full py-2.5 px-4 rounded-xl text-xs font-semibold text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-              >
-                Cancel & Continue Viewing
-              </button>
-            </div>
-
-          </div>
-        </div>
-      )}
+      {/* Login Required Popup Modal (Dark Theme) */}
+      <LoginRequiredModal
+        isOpen={loginModalAction !== null}
+        actionType={loginModalAction || 'create'}
+        sessionExpired={modalSessionExpired}
+        onClose={() => setLoginModalAction(null)}
+        onLogin={() => {
+          setLoginModalAction(null);
+          if (onRequireLogin) onRequireLogin();
+        }}
+        onRegister={() => {
+          setLoginModalAction(null);
+          if (onRequireRegister) onRequireRegister();
+        }}
+      />
 
       {/* Use Cases */}
       <section className="bg-slate-50/60 dark:bg-slate-900/40 py-14">

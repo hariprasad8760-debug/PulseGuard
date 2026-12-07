@@ -18,6 +18,7 @@ class ModuleStatus(BaseModel):
     lip_analysis: str = Field(default="not_implemented", description="Lip movement & audio-video sync analysis")
     eye_gaze: str = Field(default="not_implemented", description="Eye & iris gaze tracking")
     risk_assessment: str = Field(default="not_implemented", description="Multi-signal ensemble decision engine")
+    screen_analysis: str = Field(default="not_implemented", description="Shared-screen visual change & layout analysis")
 
 
 class StatusResponse(BaseModel):

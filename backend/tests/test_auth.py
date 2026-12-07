@@ -111,3 +111,43 @@ def test_forgot_and_reset_password_flow():
     assert login_res.status_code == 200
     assert login_res.json()["user"]["name"] == "Dr. Jane Doe"
 
+
+def test_session_verify_logout_and_expiration():
+    """Verify session verification succeeds when valid, fails after logout, and handles expiration."""
+    import time
+    from app.routes.auth import ACTIVE_SESSIONS
+
+    login_res = client.post(
+        "/api/auth/login",
+        json={"email": "candidate.alex@example.com", "password": "SecureVerify2026#"},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["token"]
+
+    # Valid session check
+    ver_ok = client.get("/api/auth/verify", headers={"Authorization": f"Bearer {token}"})
+    assert ver_ok.status_code == 200
+    assert ver_ok.json()["authenticated"] is True
+    assert ver_ok.json()["user"]["email"] == "candidate.alex@example.com"
+
+    # Missing token fails cleanly with 401
+    ver_none = client.get("/api/auth/verify")
+    assert ver_none.status_code == 401
+
+    # Expired session fails cleanly with 401 and purges token
+    ACTIVE_SESSIONS[token]["expires_at"] = time.time() - 10.0
+    ver_exp = client.get("/api/auth/verify", headers={"Authorization": f"Bearer {token}"})
+    assert ver_exp.status_code == 401
+    assert "expired" in ver_exp.json()["detail"].lower()
+    assert token not in ACTIVE_SESSIONS
+
+    # Re-login and explicit logout revokes session
+    login2 = client.post(
+        "/api/auth/login",
+        json={"email": "candidate.alex@example.com", "password": "SecureVerify2026#"},
+    ).json()["token"]
+    logout_res = client.post("/api/auth/logout", headers={"Authorization": f"Bearer {login2}"})
+    assert logout_res.status_code == 200
+    assert logout_res.json()["revoked"] is True
+    assert client.get("/api/auth/verify", headers={"Authorization": f"Bearer {login2}"}).status_code == 401
+

@@ -29,7 +29,16 @@ class AuthResponse(BaseModel):
     status: str = Field(default="success")
     token: str = Field(..., description="Bearer session token")
     user: UserProfile
+    expires_at: Optional[float] = Field(default=None, description="Unix timestamp when the session expires")
     message: str = Field(default="Authentication successful")
+
+
+class SessionVerifyResponse(BaseModel):
+    """Session verification response returned by GET /api/auth/verify."""
+    status: str = Field(default="ok")
+    authenticated: bool = Field(default=True)
+    user: UserProfile
+    expires_at: float
 
 
 class ForgotPasswordRequest(BaseModel):

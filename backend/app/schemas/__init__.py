@@ -29,6 +29,11 @@ from app.schemas.risk import (
     RiskAssessResponse,
     RiskResetRequest,
 )
+from app.schemas.screen import (
+    ScreenAnalyzeRequest,
+    ScreenAnalyzeResponse,
+    ScreenResetRequest,
+)
 
 __all__ = [
     "HealthResponse",
@@ -61,5 +66,8 @@ __all__ = [
     "GazeResetRequest",
     "RiskAssessRequest",
     "RiskAssessResponse",
-    "RiskResetRequest"
+    "RiskResetRequest",
+    "ScreenAnalyzeRequest",
+    "ScreenAnalyzeResponse",
+    "ScreenResetRequest"
 ]
