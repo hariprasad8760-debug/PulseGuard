@@ -4,21 +4,24 @@ from pydantic import BaseModel, Field
 
 
 class UserProfile(BaseModel):
-    """User profile data returned upon successful authentication."""
+    """User profile data returned upon successful authentication (never includes password hash)."""
+    id: Optional[int] = Field(default=None, description="Unique database user ID")
     name: str = Field(..., description="Display name of the user")
     email: str = Field(..., description="User email address")
     role: str = Field(default="Participant", description="User role in calls")
+    account_status: Optional[str] = Field(default="active", description="Account status")
+    created_at: Optional[str] = Field(default=None, description="Account creation ISO UTC timestamp")
 
 
 class LoginRequest(BaseModel):
     """User login request payload."""
     email: str = Field(..., description="Registered email address")
-    password: str = Field(..., min_length=6, description="Account password")
+    password: str = Field(..., min_length=1, description="Account password")
 
 
 class RegisterRequest(BaseModel):
     """User registration request payload."""
-    name: str = Field(..., min_length=2, max_length=60, description="Full name")
+    name: str = Field(..., min_length=2, max_length=120, description="Full name")
     email: str = Field(..., description="Email address")
     password: str = Field(..., min_length=8, description="Account password")
     role: str = Field(default="Examiner / Call Host", description="Platform role")
@@ -31,6 +34,18 @@ class AuthResponse(BaseModel):
     user: UserProfile
     expires_at: Optional[float] = Field(default=None, description="Unix timestamp when the session expires")
     message: str = Field(default="Authentication successful")
+
+
+class MeResponse(BaseModel):
+    """Current authenticated user response for GET /api/auth/me."""
+    status: str = Field(default="ok")
+    id: int
+    name: str
+    email: str
+    role: str
+    account_status: str
+    created_at: Optional[str] = None
+    user: UserProfile
 
 
 class SessionVerifyResponse(BaseModel):

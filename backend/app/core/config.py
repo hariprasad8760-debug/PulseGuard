@@ -1,14 +1,18 @@
 """PulseGuard AI - Application Configuration."""
-from typing import List, Union
+from pathlib import Path
+from typing import List, Optional, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
+
+BASE_BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
     """Central configuration loaded from environment variables or .env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(str(BASE_BACKEND_DIR / ".env"), ".env"),
         env_file_encoding="utf-8",
         extra="ignore"
     )
@@ -22,13 +26,22 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8000
 
-    # CORS origins
+    # MySQL Database configuration (loaded exclusively from environment / .env)
+    MYSQL_HOST: str = "127.0.0.1"
+    MYSQL_PORT: int = 3306
+    MYSQL_USER: str = "root"
+    MYSQL_PASSWORD: str = ""
+    MYSQL_DATABASE: str = "pulseguard_ai"
+    DATABASE_URL: Optional[str] = None
+
+    # CORS origins (supports comma-separated list plus Vercel regex pattern)
     CORS_ORIGINS: Union[str, List[str]] = [
         "http://localhost:3000",
         "http://localhost:3001",
         "http://127.0.0.1:3000",
         "http://127.0.0.1:3001"
     ]
+    CORS_ORIGIN_REGEX: Optional[str] = r"^https://.*\.vercel\.app$"
 
     # Node.js WebRTC signaling server URL
     NODE_SIGNALING_URL: str = "http://localhost:3001"
@@ -41,6 +54,23 @@ class Settings(BaseSettings):
     SMTP_FROM_EMAIL: str = ""
     SMTP_FROM_NAME: str = "PulseGuard AI Security"
     FRONTEND_URL: str = "http://localhost:3000"
+
+    def build_mysql_url(self, include_database: bool = True) -> Union[str, URL]:
+        """Construct SQLAlchemy MySQL URL safely without interpolating credentials in logs."""
+        if include_database and self.DATABASE_URL:
+            raw = self.DATABASE_URL.strip()
+            if raw.startswith("mysql://"):
+                return "mysql+pymysql://" + raw[len("mysql://"):]
+            return raw
+        return URL.create(
+            drivername="mysql+pymysql",
+            username=self.MYSQL_USER,
+            password=self.MYSQL_PASSWORD,
+            host=self.MYSQL_HOST,
+            port=self.MYSQL_PORT,
+            database=self.MYSQL_DATABASE if include_database else None,
+            query={"charset": "utf8mb4"},
+        )
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod

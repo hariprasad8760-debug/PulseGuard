@@ -25,6 +25,9 @@ wheels/
 .coverage
 htmlcov/
 .env
+*.env.local
+signaling/node_modules/
+signaling/.env
 *.db
 *.sqlite3
 models/*.pt

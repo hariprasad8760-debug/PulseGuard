@@ -1,67 +1,66 @@
-"""Authentication API routes for PulseGuard AI."""
+"""MySQL-backed Authentication API routes for PulseGuard AI."""
 import random
 import secrets
 import time
-from typing import Optional
-from fastapi import APIRouter, Header, HTTPException, Query, status
+from typing import Optional, Tuple
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import hash_password, verify_password
+from app.db.models import User, UserSession, to_iso_utc
 from app.schemas.auth import (
-    LoginRequest,
-    RegisterRequest,
     AuthResponse,
-    SessionVerifyResponse,
-    UserProfile,
     ForgotPasswordRequest,
     ForgotPasswordResponse,
-    VerifyOtpRequest,
-    VerifyOtpResponse,
+    LoginRequest,
+    MeResponse,
+    RegisterRequest,
     ResetPasswordRequest,
     ResetPasswordResponse,
+    SessionVerifyResponse,
+    UserProfile,
+    VerifyOtpRequest,
+    VerifyOtpResponse,
 )
 from app.services.email_service import send_otp_email
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
-# ── In-memory account store seeded with demo credentials ──────────────────
-DEMO_USERS: dict = {
-    "dr.jane.doe@pulseguard.ai": {
-        "name": "Dr. Jane Doe",
-        "email": "dr.jane.doe@pulseguard.ai",
-        "role": "Lead Examiner / Host",
-        "password": "PulseGuard2026!",
-    },
-    "candidate.alex@example.com": {
-        "name": "Alex Vance",
-        "email": "candidate.alex@example.com",
-        "role": "Candidate / Participant",
-        "password": "SecureVerify2026#",
-    },
-}
-
-# ── OTP store: email -> { otp, expires_at } ───────────────────────────────
-# Expires after 5 minutes (300 seconds).
+# OTP store: email -> { otp, expires_at } (5 minutes)
 OTP_STORE: dict = {}
 
-# ── Short-lived reset-authorisation tokens: token -> email ────────────────
-# Granted only after OTP is verified; valid for 15 minutes.
+# Short-lived reset tokens: token -> { email, expires_at } (15 minutes)
 VERIFIED_TOKENS: dict = {}
 
-# ── Active authenticated session tokens: token -> session dict ────────────
 SESSION_TTL_SECONDS = 86400  # 24 hours
-ACTIVE_SESSIONS: dict = {}
 
 
-def _issue_session_token(name: str, email: str, role: str, ttl_seconds: int = SESSION_TTL_SECONDS) -> tuple[str, float]:
-    """Create and persist an authenticated session token with expiration."""
-    now = time.time()
-    expires_at = now + ttl_seconds
+def _serialize_user(user: User) -> UserProfile:
+    return UserProfile(
+        id=user.id,
+        name=user.full_name,
+        email=user.email,
+        role=user.role,
+        account_status=user.account_status,
+        created_at=to_iso_utc(user.created_at),
+    )
+
+
+def _create_db_session(db: Session, user: User, ttl_seconds: int = SESSION_TTL_SECONDS) -> Tuple[str, float]:
+    """Issue a cryptographically random Bearer session token persisted in MySQL."""
+    expires_at = time.time() + ttl_seconds
     token = f"pg_sec_{secrets.token_hex(16)}"
-    ACTIVE_SESSIONS[token] = {
-        "name": name,
-        "email": email,
-        "role": role,
-        "created_at": now,
-        "expires_at": expires_at,
-    }
+    db_session = UserSession(
+        token=token,
+        user_id=user.id,
+        expires_at=expires_at,
+        revoked=False,
+    )
+    db.add(db_session)
+    db.commit()
     return token, expires_at
 
 
@@ -76,71 +75,61 @@ def _extract_bearer_token(authorization: Optional[str], query_token: Optional[st
     return None
 
 
-def validate_session_token(token: Optional[str]) -> dict:
-    """Validate an active session token and reject missing/expired sessions cleanly."""
-    if not token:
+def validate_db_session(db: Session, token: Optional[str]) -> Tuple[User, UserSession]:
+    """Validate Bearer token against MySQL user_sessions + users tables."""
+    if not token or token.startswith("pg_guest_"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required. Please log in.",
         )
 
-    session = ACTIVE_SESSIONS.get(token)
-    if not session:
+    session_row = (
+        db.query(UserSession)
+        .filter(UserSession.token == token)
+        .first()
+    )
+    if not session_row or session_row.revoked:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or logged-out session. Please log in again.",
         )
 
-    if time.time() > session["expires_at"]:
-        ACTIVE_SESSIONS.pop(token, None)
+    if time.time() > session_row.expires_at:
+        session_row.revoked = True
+        db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session expired. Please log in again.",
         )
 
-    return session
+    user = db.query(User).filter(User.id == session_row.user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account not found for session.",
+        )
+    if user.account_status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is inactive or suspended.",
+        )
+
+    return user, session_row
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# LOGIN
-# ─────────────────────────────────────────────────────────────────────────
-@router.post(
-    "/login",
-    response_model=AuthResponse,
-    status_code=status.HTTP_200_OK,
-    summary="User Login",
-    description="Authenticates user credentials and returns session token.",
-)
-async def login(credentials: LoginRequest):
-    email_key = credentials.email.lower()
+def get_current_user_and_session(
+    authorization: Optional[str] = Header(default=None),
+    token: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+) -> Tuple[User, UserSession]:
+    raw_token = _extract_bearer_token(authorization, token)
+    return validate_db_session(db, raw_token)
 
-    if email_key in DEMO_USERS:
-        stored = DEMO_USERS[email_key]
-        if stored["password"] != credentials.password:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password. Please verify your credentials.",
-            )
-        display_name = stored["name"]
-        user_role = stored["role"]
-    else:
-        if len(credentials.password) < 6:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Password must be at least 6 characters.",
-            )
-        local_name = credentials.email.split("@")[0]
-        display_name = local_name.replace(".", " ").title()
-        user_role = "Examiner / Call Host"
 
-    token, expires_at = _issue_session_token(display_name, credentials.email, user_role)
-    return AuthResponse(
-        status="success",
-        token=token,
-        user=UserProfile(name=display_name, email=credentials.email, role=user_role),
-        expires_at=expires_at,
-        message=f"Welcome back, {display_name}!",
-    )
+def get_current_user(
+    auth_ctx: Tuple[User, UserSession] = Depends(get_current_user_and_session),
+) -> User:
+    return auth_ctx[0]
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -151,26 +140,120 @@ async def login(credentials: LoginRequest):
     response_model=AuthResponse,
     status_code=status.HTTP_201_CREATED,
     summary="User Registration",
-    description="Creates a new account and returns session token.",
+    description="Creates a new account in MySQL with Argon2 password hashing and returns session token.",
 )
-async def register(payload: RegisterRequest):
-    email_key = payload.email.lower()
-    DEMO_USERS[email_key] = {
-        "name": payload.name.strip(),
-        "email": payload.email,
-        "role": payload.role,
-        "password": payload.password,
-    }
+async def register(payload: RegisterRequest, db: Session = Depends(get_db)):
+    email_key = payload.email.strip().lower()
     clean_name = payload.name.strip()
-    token, expires_at = _issue_session_token(clean_name, payload.email, payload.role)
+
+    if not email_key or "@" not in email_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a valid email address.",
+        )
+
+    existing = db.query(User).filter(User.email == email_key).first()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Account already exists",
+        )
+
+    new_user = User(
+        full_name=clean_name,
+        email=email_key,
+        password_hash=hash_password(payload.password),
+        role=(payload.role or "Participant").strip(),
+        account_status="active",
+    )
+
+    try:
+        db.add(new_user)
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Account already exists",
+        )
+
+    token, expires_at = _create_db_session(db, new_user)
+    profile = _serialize_user(new_user)
+
     return AuthResponse(
         status="success",
         token=token,
-        user=UserProfile(
-            name=clean_name, email=payload.email, role=payload.role
-        ),
+        user=profile,
         expires_at=expires_at,
-        message=f"Account created successfully for {clean_name}!",
+        message=f"Registration successful! Welcome, {clean_name}.",
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# LOGIN
+# ─────────────────────────────────────────────────────────────────────────
+@router.post(
+    "/login",
+    response_model=AuthResponse,
+    status_code=status.HTTP_200_OK,
+    summary="User Login",
+    description="Verifies user credentials against MySQL Argon2 hashes and returns a session token.",
+)
+async def login(credentials: LoginRequest, db: Session = Depends(get_db)):
+    email_key = credentials.email.strip().lower()
+    user = db.query(User).filter(User.email == email_key).first()
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account not found",
+        )
+
+    if user.account_status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is inactive or suspended.",
+        )
+
+    if not verify_password(credentials.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect password",
+        )
+
+    token, expires_at = _create_db_session(db, user)
+    profile = _serialize_user(user)
+
+    return AuthResponse(
+        status="success",
+        token=token,
+        user=profile,
+        expires_at=expires_at,
+        message=f"Welcome back, {user.full_name}!",
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# CURRENT USER (/me & /verify) & LOGOUT
+# ─────────────────────────────────────────────────────────────────────────
+@router.get(
+    "/me",
+    response_model=MeResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get Current Authenticated User",
+    description="Returns the authenticated user's profile from MySQL without password hash.",
+)
+async def get_me(current_user: User = Depends(get_current_user)):
+    profile = _serialize_user(current_user)
+    return MeResponse(
+        status="ok",
+        id=current_user.id,
+        name=current_user.full_name,
+        email=current_user.email,
+        role=current_user.role,
+        account_status=current_user.account_status,
+        created_at=profile.created_at,
+        user=profile,
     )
 
 
@@ -179,23 +262,17 @@ async def register(payload: RegisterRequest):
     response_model=SessionVerifyResponse,
     status_code=status.HTTP_200_OK,
     summary="Verify Active Authentication Session",
-    description="Validates Bearer token against active backend sessions and rejects expired tokens.",
+    description="Validates Bearer token against MySQL user_sessions and rejects expired tokens.",
 )
 async def verify_session(
-    authorization: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
+    auth_ctx: Tuple[User, UserSession] = Depends(get_current_user_and_session),
 ):
-    raw_token = _extract_bearer_token(authorization, token)
-    session = validate_session_token(raw_token)
+    user, session_row = auth_ctx
     return SessionVerifyResponse(
         status="ok",
         authenticated=True,
-        user=UserProfile(
-            name=session["name"],
-            email=session["email"],
-            role=session["role"],
-        ),
-        expires_at=session["expires_at"],
+        user=_serialize_user(user),
+        expires_at=session_row.expires_at,
     )
 
 
@@ -203,19 +280,30 @@ async def verify_session(
     "/logout",
     status_code=status.HTTP_200_OK,
     summary="Logout & Invalidate Session Token",
-    description="Revokes the active authentication token immediately.",
+    description="Revokes the active authentication token immediately in MySQL.",
 )
 async def logout_session(
     authorization: Optional[str] = Header(default=None),
     token: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
 ):
     raw_token = _extract_bearer_token(authorization, token)
-    revoked = bool(raw_token and ACTIVE_SESSIONS.pop(raw_token, None))
+    revoked = False
+    if raw_token:
+        session_row = (
+            db.query(UserSession)
+            .filter(UserSession.token == raw_token, UserSession.revoked.is_(False))
+            .first()
+        )
+        if session_row is not None:
+            session_row.revoked = True
+            db.commit()
+            revoked = True
     return {"status": "ok", "revoked": revoked}
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# FORGOT PASSWORD — generates 4-digit OTP and emails it
+# FORGOT PASSWORD / OTP / RESET PASSWORD
 # ─────────────────────────────────────────────────────────────────────────
 @router.post(
     "/forgot-password",
@@ -224,7 +312,7 @@ async def logout_session(
     summary="Forgot Password — Send OTP",
     description="Generates a 4-digit OTP valid for 5 minutes and sends it to the user's email.",
 )
-async def forgot_password(req: ForgotPasswordRequest):
+async def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
     email = req.email.strip().lower()
     if not email or "@" not in email:
         raise HTTPException(
@@ -232,10 +320,15 @@ async def forgot_password(req: ForgotPasswordRequest):
             detail="A valid email address is required.",
         )
 
-    # Generate 4-digit OTP (zero-padded)
-    otp = f"{random.randint(0, 9999):04d}"
-    expires_at = time.time() + 300  # 5 minutes
+    user = db.query(User).filter(User.email == email).first()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account not found",
+        )
 
+    otp = f"{random.randint(0, 9999):04d}"
+    expires_at = time.time() + 300
     OTP_STORE[email] = {"otp": otp, "expires_at": expires_at}
 
     result = send_otp_email(to_email=email, otp=otp)
@@ -248,9 +341,6 @@ async def forgot_password(req: ForgotPasswordRequest):
     )
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# VERIFY OTP
-# ─────────────────────────────────────────────────────────────────────────
 @router.post(
     "/verify-otp",
     response_model=VerifyOtpResponse,
@@ -282,7 +372,6 @@ async def verify_otp(req: VerifyOtpRequest):
             detail="Incorrect OTP. Please check your email and try again.",
         )
 
-    # OTP valid — remove it (single-use) and issue a short-lived reset token
     OTP_STORE.pop(email, None)
     reset_token = f"rst_{secrets.token_urlsafe(24)}"
     VERIFIED_TOKENS[reset_token] = {"email": email, "expires_at": time.time() + 900}
@@ -294,17 +383,14 @@ async def verify_otp(req: VerifyOtpRequest):
     )
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# RESET PASSWORD — uses the verified reset token
-# ─────────────────────────────────────────────────────────────────────────
 @router.post(
     "/reset-password",
     response_model=ResetPasswordResponse,
     status_code=status.HTTP_200_OK,
     summary="Reset Password",
-    description="Applies a new password using the token issued after OTP verification.",
+    description="Applies a new Argon2-hashed password in MySQL using the verified reset token.",
 )
-async def reset_password(req: ResetPasswordRequest):
+async def reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db)):
     token = req.token.strip()
 
     token_data = VERIFIED_TOKENS.get(token)
@@ -328,17 +414,15 @@ async def reset_password(req: ResetPasswordRequest):
         )
 
     email = token_data["email"]
-    if email in DEMO_USERS:
-        DEMO_USERS[email]["password"] = req.new_password
-    else:
-        DEMO_USERS[email] = {
-            "name": email.split("@")[0].title(),
-            "email": email,
-            "role": "Participant",
-            "password": req.new_password,
-        }
+    user = db.query(User).filter(User.email == email).first()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account not found",
+        )
 
-    # Invalidate the token (single-use)
+    user.password_hash = hash_password(req.new_password)
+    db.commit()
     VERIFIED_TOKENS.pop(token, None)
 
     return ResetPasswordResponse(

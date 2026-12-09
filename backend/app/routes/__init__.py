@@ -12,6 +12,8 @@ from app.routes.gaze import router as gaze_router
 from app.routes.risk import router as risk_router
 from app.routes.screen import router as screen_router
 from app.routes.auth import router as auth_router
+from app.routes.rooms import router as rooms_router
+from app.routes.interviews import router as interviews_router
 
 api_router = APIRouter(prefix="/api")
 api_router.include_router(health_router)
@@ -26,5 +28,7 @@ api_router.include_router(gaze_router)
 api_router.include_router(risk_router)
 api_router.include_router(screen_router)
 api_router.include_router(auth_router)
+api_router.include_router(rooms_router)
+api_router.include_router(interviews_router)
 
 __all__ = ["api_router"]

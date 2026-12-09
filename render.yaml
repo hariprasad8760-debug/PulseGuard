@@ -1,0 +1,33 @@
+# Render Blueprint for PulseGuard AI Backend
+# Deploys Python FastAPI (AI + Auth + MySQL ORM) + Node.js Socket.IO Signaling as one unified Render Web Service
+services:
+  - type: web
+    name: pulseguard-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: CORS_ORIGIN_REGEX
+        value: ^https://.*\.vercel\.app$
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: MYSQL_HOST
+        sync: false
+      - key: MYSQL_PORT
+        value: "3306"
+      - key: MYSQL_USER
+        sync: false
+      - key: MYSQL_PASSWORD
+        sync: false
+      - key: MYSQL_DATABASE
+        value: pulseguard_ai
+      - key: FRONTEND_URL
+        sync: false

@@ -1,132 +1,64 @@
-# PulseGuard AI — Phase 1: Real-Time Video & Audio Calling Platform
+# PulseGuard AI — Real-Time Deepfake & Liveness Video Security Platform
 
-PulseGuard AI is an academic AI security platform for real-time video communications. Phase 1 provides the foundational WebRTC two-way audio and video calling system, Socket.IO signaling, room management with unique codes, device permission handling, and call controls.
-
----
-
-## 🎨 UI Design System
-
-- **Background**: Clean white (`#FFFFFF` / `#F8FAFC`)
-- **Theme Color**: Deep Sea Blue (`#0A2540`, `#003B73`, `#0A3663`)
-- **Aesthetic**: Academic AI security project — rounded cards, subtle shadows, clean typography (Inter & JetBrains Mono), and status indicators.
+PulseGuard AI is cleanly separated into **`frontend/`** (for **Vercel**) and **`backend/`** (for **Render**).
 
 ---
 
-## 🚀 Features Implemented (Phase 1)
+## 📁 Project Structure
 
-1. **Header**:
-   - Branding: **PulseGuard AI** (Phase 1 Academic Security badge)
-   - Navigation: **Home**, **Settings** (device diagnostics & scanner), **About** (project architecture & roadmap).
-
-2. **Main Home Screen**:
-   - Title: **Secure Video Communication**
-   - Subtitle: **Create or join a secure room to start a real-time call.**
-   - Two Interactive Cards:
-     - **Create Room**:
-       1. Prompts for host name: **Enter Your Name**.
-       2. **Continue** button generates unique room code (e.g., `PG-7K4X92`).
-       3. **Copy Code** button with clipboard feedback.
-       4. Direct transition to Call Screen as **Host**.
-     - **Join Room**:
-       1. Prompts for participant name: **Enter Your Name**.
-       2. Prompts for room code: **Enter Room Code**.
-       3. **Join** button validates room code.
-       4. Validation states:
-          - If invalid: `Invalid room code. Please check and try again.`
-          - If full: `This room is already full.`
-
-3. **WebRTC Real-Time Calling Engine**:
-   - P2P Audio and Video live streaming via STUN servers (`stun:stun.l.google.com:19302`).
-   - Two Live Video Panels:
-     - **Local Participant**: Shows current user's camera feed with mirroring and local role tag.
-     - **Remote Participant**: Shows peer's live feed (no placeholder when connected).
-   - Real-time Connection Status Indicators:
-     - `Connecting...`
-     - `Connected` / `2 Participants Connected`
-     - `Participant Disconnected`
-     - `Connection Failed – Please try again`
-   - Strict 2-Participant Room Enactment.
-
-4. **Call Controls (Bottom Floating Bar)**:
-   - 🎤 **Microphone**: Mute / Unmute with visual mute badges.
-   - 📹 **Camera**: Camera Off / Camera On with user avatar placeholder.
-   - 📞 **End Call**: Gracefully stops local media tracks, closes RTCPeerConnection, notifies server, and returns to home screen.
-
-5. **Permission Management**:
-   - Requests camera and microphone access.
-   - If blocked or unavailable, displays diagnostic permission modal with **Try Again** (retry) and **Leave Call** options.
-
-6. **Phase 2 Readiness**:
-   - Clean, modular architecture: `useWebRTC` hook exposes raw `localStream` and `remoteStream` references ready to plug into canvas frame processors, rPPG heart rate analyzers, and facial landmark pipelines.
-
----
-
-## 🛠 Project Structure
-
-```
+```text
 pluseguard/
-├── server/
-│   ├── index.js          # Express + Socket.IO signaling server & static file host
-│   └── package.json      # Server dependencies (express, socket.io, cors)
-├── client/
-│   ├── index.html        # HTML entry point with Inter & JetBrains Mono fonts
-│   ├── package.json      # React 18, Vite, Tailwind CSS, Lucide icons
-│   ├── vite.config.js    # Vite configuration & backend proxy
-│   ├── tailwind.config.js # Deep Sea Blue palette configuration
-│   └── src/
-│       ├── main.jsx      # React DOM bootstrap
-│       ├── App.jsx       # Screen orchestration (Home vs Call)
-│       ├── index.css     # Tailwind imports and video styling
-│       ├── services/
-│       │   └── socket.js # Socket.IO client singleton
-│       ├── hooks/
-│       │   └── useWebRTC.js # Complete WebRTC lifecycle hook
-│       └── components/
-│           ├── Header.jsx          # Top navigation bar
-│           ├── HomeScreen.jsx      # Main landing with Create/Join cards
-│           ├── CreateRoomModal.jsx # Room generator & copy code flow
-│           ├── JoinRoomModal.jsx   # Room validation & participant join
-│           ├── CallScreen.jsx      # Video room with dual feeds & status
-│           ├── VideoPanel.jsx      # Individual video feed & placeholders
-│           ├── CallControls.jsx    # Floating bottom controls (Mute, Cam, End)
-│           ├── PermissionModal.jsx # Camera/Mic permission explanation & retry
-│           ├── AboutModal.jsx      # Academic research & roadmap
-│           └── SettingsModal.jsx   # Hardware device inspection
-└── README.md
+├── frontend/                  # React + Vite + Tailwind CSS app (Deploy to Vercel)
+│   ├── src/                   # Pages, components, WebRTC hook, API & Socket.IO clients
+│   ├── package.json
+│   ├── vite.config.js
+│   ├── vercel.json            # SPA fallback routing for Vercel
+│   └── .env.example           # VITE_API_URL & VITE_SOCKET_URL template
+├── backend/                   # Unified Backend (Deploy to Render)
+│   ├── app/                   # Python FastAPI REST API, MySQL SQLAlchemy ORM & AI models
+│   ├── signaling/             # Node.js Express + Socket.IO WebRTC signaling (+ FastAPI proxy)
+│   ├── tests/                 # Automated pytest suite
+│   ├── Dockerfile             # Single-container Render build (FastAPI + Node.js Signaling)
+│   ├── start.sh               # Startup script launching uvicorn + signaling/index.js
+│   ├── requirements.txt       # Python dependencies
+│   └── .env.example           # Backend MySQL, CORS & SMTP environment variables
+├── render.yaml                # Render Blueprint targeting backend/Dockerfile
+├── package.json               # Local full-stack dev scripts
+└── run.bat                    # Windows one-click local launcher
 ```
 
 ---
 
-## 🏃 How to Run
+## 🚀 Deployment Guide (Vercel + Render)
 
-### Option 1: Unified Production Mode (Single Command)
-1. Build the client:
-   ```bash
-   cd client
-   npm run build
-   cd ..
-   ```
-2. Start the server (serves both API, WebRTC signaling, and frontend on port `3001`):
-   ```bash
-   node server/index.js
-   ```
-3. Open your browser at:
-   ```
-   http://localhost:3001
-   ```
+### 1. Deploy Backend (`backend/`) on Render
+1. Push this repository to GitHub (`.gitignore` excludes `venv/`, `node_modules/`, and `.env` secrets).
+2. In **Render**, click **New + -> Web Service** (or **New + -> Blueprint** using `render.yaml`).
+3. Set **Root Directory** to `backend` and **Language / Runtime** to **Docker** (`backend/Dockerfile`).
+4. Set Render **Environment Variables** (connecting to your hosted MySQL database such as Aiven, Railway, or Cloud MySQL):
+   - `DATABASE_URL` *(or `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE=pulseguard_ai`)*
+   - `CORS_ORIGINS` = `https://your-project.vercel.app`
+   - `CORS_ORIGIN_REGEX` = `^https://.*\.vercel\.app$`
+   - `FRONTEND_URL` = `https://your-project.vercel.app`
+5. Copy your deployed Render service URL (e.g. `https://pulseguard-backend.onrender.com`). It serves both `/api/*` (FastAPI + MySQL + AI) and `/socket.io/*` (WebRTC signaling).
 
-### Option 2: Development Mode (Hot Reload)
-1. Start the backend signaling server:
-   ```bash
-   cd server
-   node index.js
-   ```
-2. In a separate terminal, start Vite frontend:
-   ```bash
-   cd client
-   npm run dev
-   ```
-3. Open:
-   ```
-   http://localhost:3000
-   ```
+### 2. Deploy Frontend (`frontend/`) on Vercel
+1. In **Vercel**, import the same GitHub repository.
+2. Set **Root Directory** to `frontend` (Framework Preset: **Vite**, Build Command: `npm run build`, Output Directory: `dist`).
+3. Add Vercel **Environment Variables**:
+   - `VITE_API_URL` = `https://your-render-backend.onrender.com`
+   - `VITE_SOCKET_URL` = `https://your-render-backend.onrender.com`
+4. Deploy!
+
+---
+
+## 💻 Running Locally
+
+Start all local services (Vite on `:3000`, Signaling on `:3001`, FastAPI on `:8000`):
+```bash
+npm run dev
+```
+Or run tests:
+```bash
+npm run backend:test
+```

@@ -1,18 +1,21 @@
 {
   "name": "pulseguard-ai",
   "version": "1.0.0",
-  "description": "PulseGuard AI - Secure Real-Time Video & Audio Communication Platform",
-  "main": "server/index.js",
+  "description": "PulseGuard AI - Real-Time Deepfake & Liveness Video Security Platform",
+  "main": "backend/signaling/index.js",
   "scripts": {
-    "start": "concurrently -k -n \"signaling,client,ai-backend\" -c \"cyan,green,magenta\" \"npm run server\" \"npm run client\" \"npm run backend:python\"",
-    "build": "npm run build --prefix client",
-    "server": "node server/index.js",
-    "client": "npm run dev --prefix client",
+    "start": "concurrently -k -n \"signaling,frontend,ai-backend\" -c \"cyan,green,magenta\" \"npm run backend:signaling\" \"npm run frontend\" \"npm run backend:python\"",
+    "build": "npm run build --prefix frontend",
+    "frontend": "npm run dev --prefix frontend",
+    "frontend:build": "npm run build --prefix frontend",
+    "server": "node backend/signaling/index.js",
+    "client": "npm run dev --prefix frontend",
+    "backend:signaling": "node backend/signaling/index.js",
     "backend:python": "backend\\venv\\Scripts\\python.exe -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload",
     "backend:test": "backend\\venv\\Scripts\\python.exe -m pytest backend -v",
-    "dev": "concurrently -k -n \"signaling,client,ai-backend\" -c \"cyan,green,magenta\" \"npm run server\" \"npm run client\" \"npm run backend:python\"",
-    "dev:all": "concurrently -k -n \"signaling,client,ai-backend\" -c \"cyan,green,magenta\" \"npm run server\" \"npm run client\" \"npm run backend:python\"",
-    "install:all": "npm install --prefix server && npm install --prefix client"
+    "dev": "concurrently -k -n \"signaling,frontend,ai-backend\" -c \"cyan,green,magenta\" \"npm run backend:signaling\" \"npm run frontend\" \"npm run backend:python\"",
+    "dev:all": "concurrently -k -n \"signaling,frontend,ai-backend\" -c \"cyan,green,magenta\" \"npm run backend:signaling\" \"npm run frontend\" \"npm run backend:python\"",
+    "install:all": "npm install --prefix backend/signaling && npm install --prefix frontend"
   },
   "keywords": [
     "webrtc",

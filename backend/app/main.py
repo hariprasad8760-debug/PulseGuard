@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.core.config import settings
+from app.core.database import engine, init_db
 from app.routes import api_router
 
 # Configure structured logging
@@ -34,6 +35,10 @@ async def lifespan(app: FastAPI):
     logger.info("Starting %s v%s in %s mode...", settings.APP_NAME, settings.APP_VERSION, settings.ENVIRONMENT)
     logger.info("Allowed CORS origins: %s", settings.CORS_ORIGINS)
     logger.info("Configured Node.js signaling URL: %s", settings.NODE_SIGNALING_URL)
+
+    # Initialize MySQL ORM connection & auto-create tables
+    if not init_db():
+        logger.error("MySQL database initialization failed during startup.")
     
     # Initialize MediaPipe Face Detection
     try:
@@ -66,6 +71,7 @@ async def lifespan(app: FastAPI):
     yield
     logger.info("Shutting down %s...", settings.APP_NAME)
     face_service.close()
+    engine.dispose()
 
 
 app = FastAPI(
@@ -81,6 +87,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
