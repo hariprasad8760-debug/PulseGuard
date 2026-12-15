@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  Shield, Eye, Cpu, Activity, Brain, ChevronDown, ChevronUp,
+  Shield, Cpu, Activity, Brain, ChevronDown, ChevronUp,
   X, Server, CheckCircle2, AlertTriangle, Clock, RefreshCw,
-  Layers, Lock, Sparkles, Mic
+  Layers, Lock, Unlock, Sparkles, Users
 } from 'lucide-react';
 import { checkBackendHealth, getBackendStatus } from '../services/api';
 import OverallReviewDashboard from './OverallReviewDashboard';
@@ -238,15 +238,17 @@ export default function SecurityPanel({
   temporalStatus = 'idle', // 'idle' | 'analyzing' | 'available' | 'insufficient_data' | 'unavailable'
   lipData = null,
   lipStatus = 'idle',
-  gazeData = null,
-  gazeStatus = 'idle',
-  isAudioMuted = false,
   riskAssessment = null,
   peerRiskMap = {},
   isHost = false,
   userName = 'You',
   lastAnalyzedAt = null,
-  isDocked = false
+  isDocked = false,
+  roomParticipants = [],
+  onToggleSecurityPermission,
+  updatingPermUserId = null,
+  onOpenPermissionsModal,
+  enabledAnalyses = null
 }) {
   const [technicalExpanded, setTechnicalExpanded] = useState(false);
   const [backendState, setBackendState] = useState('checking'); // 'checking' | 'connected' | 'unavailable'
@@ -419,7 +421,6 @@ export default function SecurityPanel({
   const tempRppgAvail = temporalData?.model_availability?.rppg || (rppgData?.signal_available ? 'Available' : 'Unavailable');
   const tempCnnAvail = temporalData?.model_availability?.deepfake_cnn || (hasValidDeepfakeScores ? 'Available' : 'Unavailable');
   const tempLipAvail = temporalData?.model_availability?.lip_analysis || (lipData?.status === 'success' ? 'Available' : 'Unavailable');
-  const tempGazeAvail = temporalData?.model_availability?.eye_gaze || (gazeData?.status === 'success' ? 'Available' : 'Unavailable');
   const tempInconsistencies = isTemporalReady ? temporalData.detected_inconsistencies || [] : [];
   const tempWarnings = temporalData?.warnings || [];
 
@@ -437,7 +438,7 @@ export default function SecurityPanel({
     return 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700';
   };
 
-  // Derive honest Lip & A/V Sync display labels
+  // Derive visual-only Lip Movement display label (no voice/audio analysis in SecurityPanel)
   const lipReady = backendState !== 'unavailable' && lipStatus !== 'unavailable' && lipData?.status === 'success';
   const lipTrackingLabel =
     backendState === 'unavailable' || lipStatus === 'unavailable' || lipData?.status === 'unavailable'
@@ -446,43 +447,15 @@ export default function SecurityPanel({
       ? lipData.lip_tracking_status || 'Normal'
       : 'Insufficient Data';
 
-  const avSyncLabel =
-    backendState === 'unavailable' || lipStatus === 'unavailable' || lipData?.status === 'unavailable'
-      ? 'Tracking Unavailable'
-      : lipReady
-      ? lipData.audio_video_sync_status || 'Insufficient Data'
-      : 'Insufficient Data';
-
-  // Derive honest Eye Gaze display labels
-  const gazeReady = backendState !== 'unavailable' && gazeStatus !== 'unavailable' && gazeData?.status === 'success';
-  const gazeTrackingLabel =
-    backendState === 'unavailable' || gazeStatus === 'unavailable' || gazeData?.status === 'unavailable'
-      ? 'Tracking Unavailable'
-      : gazeReady
-      ? gazeData.gaze_tracking_status || 'Normal'
-      : 'Insufficient Data';
-
-  const gazeDirectionLabel =
-    gazeTrackingLabel === 'Tracking Unavailable'
-      ? 'Tracking Unavailable'
-      : gazeReady
-      ? gazeData.current_gaze_direction || 'Insufficient Data'
-      : 'Insufficient Data';
-
-  const formatDurationSec = (ms) => {
-    if (typeof ms !== 'number' || Number.isNaN(ms)) return 'Insufficient Data';
-    return `${(ms / 1000).toFixed(1)}s`;
-  };
-
   // Resolve active Unified Risk Dashboard target (supports Interviewer monitoring Candidate or Local view)
   const peerRiskList = Object.values(peerRiskMap || {});
   let displayedRisk = riskAssessment;
   let displayedTargetLabel = `${userName} (${isHost ? 'Interviewer / Local' : 'Candidate / Local'})`;
 
   if (selectedRiskView !== 'local') {
-    if (selectedRiskView === 'auto' && isHost && peerRiskList.length > 0) {
+    if (selectedRiskView === 'auto' && peerRiskList.length > 0 && (isHost || !displayedRisk)) {
       displayedRisk = peerRiskList[0].assessment;
-      displayedTargetLabel = `${peerRiskList[0].participantName} (Remote Candidate)`;
+      displayedTargetLabel = `${peerRiskList[0].participantName} (${peerRiskList[0].isHost ? 'Interviewer' : 'Candidate'})`;
     } else if (selectedRiskView !== 'auto') {
       const match = peerRiskList.find((p) => p.peerId === selectedRiskView);
       if (match) {
@@ -628,6 +601,7 @@ export default function SecurityPanel({
             displayedRisk={displayedRisk}
             backendState={backendState}
             backendModules={backendModules}
+            enabledAnalyses={enabledAnalyses}
             peerRiskList={peerRiskList}
             selectedRiskView={selectedRiskView}
             onSelectRiskView={setSelectedRiskView}
@@ -642,17 +616,80 @@ export default function SecurityPanel({
             deepfakeStatus={deepfakeStatus}
             lipData={lipData}
             lipStatus={lipStatus}
-            gazeData={gazeData}
-            gazeStatus={gazeStatus}
             temporalData={temporalData}
             temporalStatus={temporalStatus}
           />
+
+          {/* Host-Only Participant Access Control Section */}
+          {isHost && (
+            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs space-y-2.5">
+              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
+                <div className="flex items-center space-x-2">
+                  <Users className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                    Participant Security Access
+                  </h3>
+                </div>
+                {onOpenPermissionsModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenPermissionsModal}
+                    className="text-[11px] font-semibold text-deepsea-700 dark:text-sky-400 hover:underline cursor-pointer"
+                  >
+                    Manage All
+                  </button>
+                )}
+              </div>
+
+              {roomParticipants.filter((p) => !p.is_host).length === 0 ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  No external participants joined yet. AI Security is Host-only by default.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {roomParticipants
+                    .filter((p) => !p.is_host)
+                    .map((p) => {
+                      const busy = updatingPermUserId === p.user_id;
+                      return (
+                        <div
+                          key={p.user_id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-800 dark:text-white truncate">{p.display_name}</p>
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {p.is_active ? (p.can_view_security ? 'Permitted' : 'Restricted') : 'Left room'}
+                            </p>
+                          </div>
+                          {onToggleSecurityPermission && (
+                            <button
+                              type="button"
+                              disabled={busy || !p.is_active}
+                              onClick={() => onToggleSecurityPermission(p)}
+                              className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-45 shrink-0 ${
+                                p.can_view_security
+                                  ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                              }`}
+                            >
+                              {p.can_view_security ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                              <span>{busy ? '...' : p.can_view_security ? 'Revoke' : 'Grant'}</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </section>
+          )}
 
           {/* Section 1: Human Liveness Assessment */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
               <div className="flex items-center space-x-2">
-                <Eye className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                <Shield className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
                 <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
                   Human Liveness Assessment
                 </h3>
@@ -979,102 +1016,7 @@ export default function SecurityPanel({
             </div>
           </section>
 
-          {/* Section 4: Audio-Video Synchronization (Step 5) */}
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
-              <div className="flex items-center space-x-2">
-                <Mic className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
-                  Audio-Video Synchronization
-                </h3>
-              </div>
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${getStep5BadgeClass(avSyncLabel)}`}>
-                {avSyncLabel}
-              </span>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">A/V Synchronization Status:</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">{avSyncLabel}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Microphone Activity:</span>
-                <span className="font-semibold text-slate-700 dark:text-slate-300">
-                  {isAudioMuted
-                    ? 'Muted by participant'
-                    : lipReady && lipData.audio_active_ratio !== null
-                    ? `${Math.round(lipData.audio_active_ratio * 100)}% active speech energy`
-                    : 'Insufficient Data'}
-                </span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Envelope Correlation / Lag:</span>
-                <span className="font-mono text-slate-700 dark:text-slate-300">
-                  {lipReady && lipData.av_correlation !== null
-                    ? `r=${lipData.av_correlation} (${lipData.estimated_av_offset_ms ?? 0} ms)`
-                    : 'Insufficient Data'}
-                </span>
-              </div>
-              {lipData?.message && (
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 italic pt-0.5">
-                  {lipData.message}
-                </div>
-              )}
-            </div>
-
-            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
-              <strong>Method Scope:</strong> Compares visible mouth articulation energy against Web Audio RMS without storing audio. Does not verify phonemes or spoken words.
-            </div>
-          </section>
-
-          {/* Section 5: Eye Gaze Tracking (Step 5) */}
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
-              <div className="flex items-center space-x-2">
-                <Eye className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
-                  Eye Gaze Tracking
-                </h3>
-              </div>
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${getStep5BadgeClass(gazeTrackingLabel)}`}>
-                {gazeTrackingLabel}
-              </span>
-            </div>
-
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Gaze Tracking Status:</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">{gazeTrackingLabel}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Estimated Gaze Direction:</span>
-                <span className="font-bold text-slate-800 dark:text-slate-200">{gazeDirectionLabel}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Time Spent Looking Away:</span>
-                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                  {gazeReady
-                    ? `${formatDurationSec(gazeData.look_away_duration_ms)} (${gazeData.look_away_percentage ?? 0}%)`
-                    : 'Insufficient Data'}
-                </span>
-              </div>
-              <div className="flex justify-between py-1">
-                <span className="text-slate-500 dark:text-slate-400">Gaze Shifts / Occlusions:</span>
-                <span className="font-mono text-slate-700 dark:text-slate-300">
-                  {gazeReady
-                    ? `${gazeData.gaze_changes_count} shift(s), ${gazeData.blink_or_occlusion_frames} blink/occ`
-                    : 'Insufficient Data'}
-                </span>
-              </div>
-            </div>
-
-            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
-              <strong>Ethical Limitation:</strong> Approximate gaze estimation from 2D iris landmarks can be affected by glasses glare or lighting. Looking away is never classified as cheating or fraud.
-            </div>
-          </section>
-
-          {/* Section 6: Temporal Analysis (Step 5) */}
+          {/* Section 4: Temporal Analysis (Step 5) */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
               <div className="flex items-center space-x-2">
@@ -1125,11 +1067,11 @@ export default function SecurityPanel({
               </div>
 
               <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">rPPG / CNN / Lip / Gaze:</span>
+                <span className="text-slate-500 dark:text-slate-400">rPPG / CNN / Lip:</span>
                 <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                   {backendState === 'unavailable'
                     ? 'Unavailable'
-                    : `${tempRppgAvail === 'Available' ? 'rPPG:OK' : 'rPPG:--'} | ${tempCnnAvail === 'Available' ? 'CNN:OK' : 'CNN:--'} | ${tempLipAvail === 'Available' ? 'Lip:OK' : 'Lip:--'} | ${tempGazeAvail === 'Available' ? 'Gaze:OK' : 'Gaze:--'}`}
+                    : `${tempRppgAvail === 'Available' ? 'rPPG:OK' : 'rPPG:--'} | ${tempCnnAvail === 'Available' ? 'CNN:OK' : 'CNN:--'} | ${tempLipAvail === 'Available' ? 'Lip:OK' : 'Lip:--'}`}
                 </span>
               </div>
 
@@ -1258,9 +1200,9 @@ export default function SecurityPanel({
                     </span>
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
-                    <span className="text-slate-500">Lip &amp; Gaze Tracking:</span>
+                    <span className="text-slate-500">Lip Movement Tracking:</span>
                     <span className="font-mono text-slate-700 dark:text-slate-300">
-                      {`Lip: ${lipTrackingLabel} | A/V: ${avSyncLabel} | Gaze: ${gazeDirectionLabel}`}
+                      {`Lip: ${lipTrackingLabel}`}
                     </span>
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800">
@@ -1274,7 +1216,7 @@ export default function SecurityPanel({
                   <div className="flex justify-between py-1">
                     <span className="text-slate-500">Risk Assessment:</span>
                     <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                      {riskLevelText} ({displayedRisk?.active_modules_count || 0}/8 modules)
+                      {riskLevelText} ({Math.min(displayedRisk?.active_modules_count || 0, 7)}/7 modules)
                     </span>
                   </div>
                 </div>

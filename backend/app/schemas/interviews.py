@@ -1,6 +1,6 @@
 """Interview history Pydantic schemas for PulseGuard AI."""
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class InterviewHistoryItem(BaseModel):
@@ -26,3 +26,7 @@ class InterviewHistoryResponse(BaseModel):
     completed_interviews: int
     active_interviews: int
     interviews: List[InterviewHistoryItem]
+
+
+class BulkDeleteInterviewsRequest(BaseModel):
+    interview_ids: List[int] = Field(..., min_length=1)

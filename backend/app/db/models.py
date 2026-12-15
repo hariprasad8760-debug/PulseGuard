@@ -82,6 +82,8 @@ class InterviewRoom(Base):
     room_code: Mapped[str] = mapped_column(String(24), unique=True, index=True, nullable=False)
     creator_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     max_participants: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    room_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="interview")
+    enabled_analyses: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
     room_status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     start_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=utc_now)
@@ -105,6 +107,7 @@ class RoomParticipant(Base):
     joined_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
     left_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    can_view_security: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     room = relationship("InterviewRoom", back_populates="participants")
     user = relationship("User", back_populates="room_memberships")

@@ -7,7 +7,11 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.db.models import InterviewHistory, User, to_iso_utc, utc_now
 from app.routes.auth import get_current_user
-from app.schemas.interviews import InterviewHistoryItem, InterviewHistoryResponse
+from app.schemas.interviews import (
+    BulkDeleteInterviewsRequest,
+    InterviewHistoryItem,
+    InterviewHistoryResponse,
+)
 
 router = APIRouter(prefix="/interviews", tags=["Interview History"])
 
@@ -104,6 +108,58 @@ async def get_interview_history(
     )
 
 
+@router.post(
+    "/bulk-delete",
+    status_code=status.HTTP_200_OK,
+    summary="Bulk Delete Interview History Records",
+    description="Permanently deletes selected host-owned interview history records from MySQL.",
+)
+async def bulk_delete_interview_records(
+    payload: BulkDeleteInterviewsRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    requested_ids = sorted({int(i) for i in payload.interview_ids if int(i) > 0})
+    if not requested_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid interview record IDs supplied.",
+        )
+
+    matching_records = (
+        db.query(InterviewHistory)
+        .filter(InterviewHistory.id.in_(requested_ids))
+        .all()
+    )
+    if not matching_records:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No matching interview history records found.",
+        )
+
+    authorized_records = [r for r in matching_records if r.interviewer_id == current_user.id]
+    if not authorized_records:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: only the authorized interview host can delete selected interview records.",
+        )
+
+    deleted_ids = [r.id for r in authorized_records]
+    skipped_unauthorized_count = len(matching_records) - len(authorized_records)
+    for rec in authorized_records:
+        db.delete(rec)
+    db.commit()
+
+    return {
+        "status": "ok",
+        "deleted": True,
+        "deleted_ids": deleted_ids,
+        "deleted_count": len(deleted_ids),
+        "skipped_unauthorized_count": skipped_unauthorized_count,
+        "message": f"Permanently deleted {len(deleted_ids)} interview history record(s).",
+    }
+
+
 @router.get(
     "/{interview_id}",
     response_model=InterviewHistoryItem,
@@ -138,3 +194,40 @@ async def get_interview_detail(
         for u in db.query(User).filter(User.id.in_(uid_set)).all()
     }
     return _serialize_history(record, current_user.id, user_map)
+
+
+@router.delete(
+    "/{interview_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Delete Interview History Record",
+    description="Permanently deletes an interview history record from MySQL when requested by its authorized host.",
+)
+async def delete_interview_record(
+    interview_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    record = db.query(InterviewHistory).filter(InterviewHistory.id == interview_id).first()
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interview record not found.",
+        )
+
+    if record.interviewer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: only the authorized interview host can delete this interview history record.",
+        )
+
+    deleted_room_code = record.room_code
+    db.delete(record)
+    db.commit()
+
+    return {
+        "status": "ok",
+        "deleted": True,
+        "interview_id": interview_id,
+        "room_code": deleted_room_code,
+        "message": "Interview history record deleted permanently.",
+    }

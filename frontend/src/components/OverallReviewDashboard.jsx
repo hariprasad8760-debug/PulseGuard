@@ -12,8 +12,7 @@ export const CORE_MODEL_KEYS = [
 
 export const TEMPORAL_MODEL_KEYS = [
   'head_rotation',
-  'lip_audio_sync',
-  'eye_gaze',
+  'lip_movement',
   'temporal_analysis'
 ];
 
@@ -25,9 +24,9 @@ export function resolveRacingRiskState(riskLevelText, displayedRisk, backendStat
   const effectiveLevel = backendState === 'unavailable' ? 'INCONCLUSIVE' : (riskLevelText || 'INCONCLUSIVE');
   const hasCalibratedScore = Boolean(
     effectiveLevel !== 'INCONCLUSIVE' &&
-      displayedRisk?.score_calibrated === true &&
       typeof displayedRisk?.risk_score_pct === 'number' &&
-      !Number.isNaN(displayedRisk.risk_score_pct)
+      !Number.isNaN(displayedRisk.risk_score_pct) &&
+      displayedRisk?.score_calibrated !== false
   );
 
   const calibratedPct = hasCalibratedScore
@@ -100,7 +99,11 @@ function checkBackendModuleReady(backendModules, apiKey, displayName) {
 }
 
 function resolveRemoteModuleStatus(key, name, displayedRisk) {
-  const mod = displayedRisk?.module_status?.[key];
+  const mod =
+    displayedRisk?.module_status?.[key] ||
+    (key === 'lip_movement'
+      ? displayedRisk?.module_status?.lip_audio_sync || displayedRisk?.module_status?.lip_analysis
+      : null);
   if (!mod) {
     return makeStatusItem(key, name, 'yellow', 'Insufficient Data', 'Awaiting peer update');
   }
@@ -117,11 +120,13 @@ function resolveRemoteModuleStatus(key, name, displayedRisk) {
 }
 
 /**
- * Resolves all 8 module statuses honestly from GET /api/status plus live pipeline telemetry.
+ * Resolves AI Security Dashboard module statuses from GET /api/status plus live pipeline telemetry.
+ * Note: Eye gaze & speaker voice monitoring are strictly separated into pre-interview verification and bottom popup alerts.
  */
 export function resolveAllModuleStatuses({
   backendState,
   backendModules,
+  enabledAnalyses = null,
   isViewingRemotePeer,
   displayedRisk,
   analysisState,
@@ -132,25 +137,27 @@ export function resolveAllModuleStatuses({
   deepfakeStatus,
   lipData,
   lipStatus,
-  gazeData,
-  gazeStatus,
   temporalData,
   temporalStatus
 }) {
   const definitions = [
-    { key: 'face_detection', name: 'Face Detection', apiKey: 'face_detection' },
-    { key: 'facial_landmarks', name: 'Facial Landmark Tracking', apiKey: 'face_detection' },
-    { key: 'rppg', name: 'PhysNet rPPG', apiKey: 'rppg' },
-    { key: 'deepfake_cnn', name: 'Deepfake CNN Detection', apiKey: 'deepfake_detection' },
-    { key: 'head_rotation', name: 'Head Rotation Analysis', apiKey: 'temporal_analysis' },
-    { key: 'lip_audio_sync', name: 'Lip-Audio Synchronization', apiKey: 'lip_analysis' },
-    { key: 'eye_gaze', name: 'Eye Gaze Tracking', apiKey: 'eye_gaze' },
-    { key: 'temporal_analysis', name: 'Temporal Analysis', apiKey: 'temporal_analysis' }
+    { key: 'face_detection', name: 'Face Detection', apiKey: 'face_detection', optionKey: 'face_liveness' },
+    { key: 'facial_landmarks', name: 'Facial Landmark Tracking', apiKey: 'face_detection', optionKey: 'face_liveness' },
+    { key: 'rppg', name: 'PhysNet rPPG', apiKey: 'rppg', optionKey: 'face_liveness' },
+    { key: 'deepfake_cnn', name: 'Deepfake CNN Detection', apiKey: 'deepfake_detection', optionKey: 'deepfake' },
+    { key: 'head_rotation', name: 'Head Rotation Analysis', apiKey: 'temporal_analysis', optionKey: 'temporal' },
+    { key: 'lip_movement', name: 'Lip Movement Analysis', apiKey: 'lip_analysis', optionKey: 'lip' },
+    { key: 'temporal_analysis', name: 'Temporal Analysis', apiKey: 'temporal_analysis', optionKey: 'temporal' }
   ];
 
   const byKey = {};
 
-  definitions.forEach(({ key, name, apiKey }) => {
+  definitions.forEach(({ key, name, apiKey, optionKey }) => {
+    if (Array.isArray(enabledAnalyses) && !enabledAnalyses.includes(optionKey)) {
+      byKey[key] = makeStatusItem(key, name, 'grey', 'Disabled', 'Not enabled for room');
+      return;
+    }
+
     if (isViewingRemotePeer) {
       byKey[key] = resolveRemoteModuleStatus(key, name, displayedRisk);
       return;
@@ -253,33 +260,19 @@ export function resolveAllModuleStatuses({
         }
         break;
       }
-      case 'lip_audio_sync': {
+      case 'lip_movement': {
         if (lipStatus === 'unavailable' || lipData?.status === 'unavailable') {
-          byKey[key] = makeStatusItem(key, name, 'red', 'Unavailable', 'Lip/audio unavailable');
+          byKey[key] = makeStatusItem(key, name, 'red', 'Unavailable', 'Lip tracking unavailable');
         } else if (lipData?.status === 'success') {
-          if (lipData.audio_video_sync_status === 'Insufficient Data') {
-            byKey[key] = makeStatusItem(key, name, 'yellow', 'Limited', 'Mic muted / no audio');
-          } else {
-            byKey[key] = makeStatusItem(key, name, 'green', 'Active', lipData.audio_video_sync_status || 'Synchronized');
-          }
-        } else {
-          byKey[key] = makeStatusItem(key, name, 'yellow', 'Insufficient Data', 'Collecting lip frames');
-        }
-        break;
-      }
-      case 'eye_gaze': {
-        if (gazeStatus === 'unavailable' || gazeData?.status === 'unavailable') {
-          byKey[key] = makeStatusItem(key, name, 'red', 'Unavailable', 'Iris tracking unavailable');
-        } else if (gazeData?.status === 'success') {
           byKey[key] = makeStatusItem(
             key,
             name,
             'green',
             'Active',
-            gazeData.current_gaze_direction || 'Gaze tracked'
+            lipData.mouth_activity_state || lipData.lip_tracking_status || 'Tracking mouth dynamics'
           );
         } else {
-          byKey[key] = makeStatusItem(key, name, 'yellow', 'Insufficient Data', 'Collecting iris landmarks');
+          byKey[key] = makeStatusItem(key, name, 'yellow', 'Insufficient Data', 'Collecting lip frames');
         }
         break;
       }
@@ -307,8 +300,9 @@ export function resolveAllModuleStatuses({
   const coreModels = CORE_MODEL_KEYS.map((k) => byKey[k]);
   const temporalModels = TEMPORAL_MODEL_KEYS.map((k) => byKey[k]);
   const activeCount = [...coreModels, ...temporalModels].filter((m) => m.color === 'green').length;
+  const totalCount = coreModels.length + temporalModels.length;
 
-  return { coreModels, temporalModels, activeCount };
+  return { coreModels, temporalModels, activeCount, totalCount };
 }
 
 const COLOR_STYLES = {
@@ -367,6 +361,7 @@ export default function OverallReviewDashboard({
   displayedRisk = null,
   backendState = 'checking',
   backendModules = null,
+  enabledAnalyses = null,
   peerRiskList = [],
   selectedRiskView = 'auto',
   onSelectRiskView,
@@ -381,8 +376,6 @@ export default function OverallReviewDashboard({
   deepfakeStatus = 'idle',
   lipData = null,
   lipStatus = 'idle',
-  gazeData = null,
-  gazeStatus = 'idle',
   temporalData = null,
   temporalStatus = 'idle'
 }) {
@@ -393,9 +386,10 @@ export default function OverallReviewDashboard({
   );
 
   const racing = resolveRacingRiskState(riskLevelText, displayedRisk, backendState);
-  const { coreModels, temporalModels, activeCount } = resolveAllModuleStatuses({
+  const { coreModels, temporalModels, activeCount, totalCount } = resolveAllModuleStatuses({
     backendState,
     backendModules,
+    enabledAnalyses,
     isViewingRemotePeer,
     displayedRisk,
     analysisState,
@@ -406,8 +400,6 @@ export default function OverallReviewDashboard({
     deepfakeStatus,
     lipData,
     lipStatus,
-    gazeData,
-    gazeStatus,
     temporalData,
     temporalStatus
   });
@@ -432,12 +424,21 @@ export default function OverallReviewDashboard({
             </div>
           </div>
 
-          <span
-            className={`inline-flex items-center space-x-1.5 text-[10px] font-extrabold px-2.5 py-1 rounded-full border uppercase tracking-wider shrink-0 ${racing.badgeClass}`}
-          >
-            <span className={`w-1.5 h-1.5 rounded-full ${racing.dotClass}`} />
-            <span>{racing.label}</span>
-          </span>
+          <div className="flex items-center space-x-1.5 shrink-0">
+            <span
+              className={`inline-flex items-center space-x-1.5 text-[10px] font-extrabold px-2.5 py-1 rounded-full border uppercase tracking-wider ${racing.badgeClass}`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${racing.dotClass}`} />
+              <span>{racing.label}</span>
+            </span>
+            <span
+              data-testid="overall-risk-percentage"
+              className="text-[10px] font-mono font-bold tabular-nums px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-700/80 text-slate-200"
+              title="Final analysis score (updates every 5 seconds)"
+            >
+              {racing.calibratedPct !== null ? `${racing.calibratedPct}%` : '--%'}
+            </span>
+          </div>
         </div>
 
         {/* Participant Switcher (when remote telemetry is present) */}
@@ -509,12 +510,6 @@ export default function OverallReviewDashboard({
               High
             </span>
           </div>
-
-          {racing.calibratedPct !== null && (
-            <div className="text-right text-[10px] font-mono text-slate-300 px-1">
-              Calibrated Score: {racing.calibratedPct}%
-            </div>
-          )}
         </div>
       </section>
 
@@ -531,7 +526,7 @@ export default function OverallReviewDashboard({
             </h3>
           </div>
           <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-300">
-            <span className={activeCount > 0 ? 'text-emerald-400' : 'text-slate-400'}>{activeCount}</span>/8 Active
+            <span className={activeCount > 0 ? 'text-emerald-400' : 'text-slate-400'}>{activeCount}</span>/{totalCount} Active
           </span>
         </div>
 

@@ -2,10 +2,15 @@
 import base64
 import logging
 from typing import Optional
-from fastapi import APIRouter, Request, HTTPException, status
+from fastapi import APIRouter, Depends, Request, HTTPException, status
+from sqlalchemy.orm import Session
 import cv2
 import numpy as np
 
+from app.core.database import get_db
+from app.core.permissions import verify_room_security_access
+from app.db.models import User
+from app.routes.auth import get_current_user
 from app.schemas.face import FaceDetectResponse
 from app.services.face_service import face_service
 
@@ -24,7 +29,11 @@ ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "image/bmp"}
     summary="Detect Face and Facial Landmarks",
     description="Analyzes an uploaded image (multipart/form-data) or base64 frame (application/json) using OpenCV and MediaPipe. Returns 3D landmark coordinates and bounding boxes."
 )
-async def detect_face(request: Request) -> FaceDetectResponse:
+async def detect_face(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FaceDetectResponse:
     """Performs real-time face and landmark detection.
     
     Accepts either multipart/form-data file upload or application/json payload with frame_base64.
@@ -32,9 +41,12 @@ async def detect_face(request: Request) -> FaceDetectResponse:
     """
     content_type = request.headers.get("content-type", "").lower()
     image_bytes: Optional[bytes] = None
+    room_code: Optional[str] = request.query_params.get("room_code") or request.query_params.get("session_id")
 
     if "multipart/form-data" in content_type:
         form = await request.form()
+        room_code = form.get("room_code") or form.get("session_id") or room_code
+        verify_room_security_access(db, current_user, str(room_code) if room_code else None)
         file = form.get("file")
         if not file or not hasattr(file, "read"):
             raise HTTPException(
@@ -64,6 +76,9 @@ async def detect_face(request: Request) -> FaceDetectResponse:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid JSON payload."
             )
+
+        room_code = body.get("room_code") or body.get("session_id") or room_code
+        verify_room_security_access(db, current_user, str(room_code) if room_code else None)
 
         raw_b64 = body.get("frame_base64")
         if not raw_b64:

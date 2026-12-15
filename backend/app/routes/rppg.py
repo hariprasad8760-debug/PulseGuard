@@ -1,7 +1,12 @@
 """PulseGuard AI - rPPG Analysis API Route."""
 import logging
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
+from app.core.database import get_db
+from app.core.permissions import verify_room_security_access
+from app.db.models import User
+from app.routes.auth import get_current_user
 from app.schemas.rppg import RPPGAnalyzeRequest, RPPGAnalyzeResponse
 from app.services.rppg_service import rppg_service
 
@@ -17,8 +22,13 @@ router = APIRouter(prefix="/rppg", tags=["rPPG Pulse Estimation"])
     summary="Estimate rPPG Pulse from Face Video Sequence",
     description="Processes a temporal sequence of facial ROI frames using the pretrained PhysNet 3D-CNN model. Returns estimated heart rate (BPM), signal quality, SNR, and confidence."
 )
-async def analyze_rppg(payload: RPPGAnalyzeRequest) -> RPPGAnalyzeResponse:
+async def analyze_rppg(
+    payload: RPPGAnalyzeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RPPGAnalyzeResponse:
     """Estimates pulse and physiological parameters from a sequence of face frames."""
+    verify_room_security_access(db, current_user, payload.session_id)
     if not payload.frames or len(payload.frames) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

@@ -5,9 +5,14 @@ import cv2
 import numpy as np
 import pytest
 from starlette.testclient import TestClient
+from app.core.database import init_db
 from app.main import app
 
+init_db()
 client = TestClient(app)
+_login = client.post("/api/auth/login", json={"email": "dr.jane.doe@pulseguard.ai", "password": "PulseGuard2026!"})
+if _login.status_code == 200:
+    client.headers.update({"Authorization": f"Bearer {_login.json()['token']}"})
 
 SAMPLE_FACE_PATH = os.path.join(os.path.dirname(__file__), "sample_face.jpg")
 

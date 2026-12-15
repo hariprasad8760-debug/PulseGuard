@@ -27,7 +27,7 @@ logger = logging.getLogger("pulseguard.gaze_service")
 
 MAX_SESSION_HISTORY = 48
 MIN_GAZE_FRAMES = 3
-BLINK_EAR_THRESHOLD = 0.20
+BLINK_EAR_THRESHOLD = 0.145
 EXTREME_YAW_THRESHOLD = 0.36
 CAMERA_H_THRESHOLD = 0.16
 CAMERA_V_THRESHOLD = 0.16
@@ -46,16 +46,23 @@ def _project_iris_in_eye(
     outer_r: Dict[str, float],
     upper_lid: Dict[str, float],
     lower_lid: Dict[str, float],
-    iris_pts: List[Dict[str, float]],
+    iris_pt: Dict[str, float],
+    upper_aux: Optional[Dict[str, float]] = None,
+    lower_aux: Optional[Dict[str, float]] = None,
+    iris_ring: Optional[List[Dict[str, float]]] = None,
 ) -> Optional[Tuple[float, float, float]]:
-    """Compute roll-invariant horizontal [-1, 1] and vertical [-1, 1] iris offset + EAR."""
+    """Compute roll-invariant horizontal [-1, 1] and vertical [-1, 1] iris offset + multi-chord EAR."""
     eye_w = _dist2d(outer_l, outer_r)
-    if eye_w < 1e-4 or not iris_pts:
+    if eye_w < 1e-4 or not iris_pt or not upper_lid or not lower_lid:
         return None
 
-    # Average iris points if ring landmarks are available
-    ix = sum(float(p["x"]) for p in iris_pts) / len(iris_pts)
-    iy = sum(float(p["y"]) for p in iris_pts) / len(iris_pts)
+    ix = float(iris_pt["x"])
+    iy = float(iris_pt["y"])
+    if iris_ring and len(iris_ring) >= 3:
+        rx_mean = sum(float(p["x"]) for p in iris_ring) / len(iris_ring)
+        ry_mean = sum(float(p["y"]) for p in iris_ring) / len(iris_ring)
+        ix = 0.65 * ix + 0.35 * rx_mean
+        iy = 0.65 * iy + 0.35 * ry_mean
 
     ux = (float(outer_r["x"]) - float(outer_l["x"])) / eye_w
     uy = (float(outer_r["y"]) - float(outer_l["y"])) / eye_w
@@ -65,13 +72,22 @@ def _project_iris_in_eye(
     h_ratio = float(np.clip(proj_h / eye_w, 0.0, 1.0))
     h_offset = (h_ratio - 0.5) * 2.0
 
-    # Vertical aperture from upper & lower lids along perpendicular axis (-uy, ux)
+    # Primary pupil chord vertical aperture along perpendicular axis (-uy, ux)
     vx, vy = -uy, ux
     lid_span = abs(
         (float(lower_lid["x"]) - float(upper_lid["x"])) * vx
         + (float(lower_lid["y"]) - float(upper_lid["y"])) * vy
     )
-    ear = lid_span / eye_w
+    ear_primary = lid_span / eye_w
+
+    if upper_aux is not None and lower_aux is not None:
+        aux_span = abs(
+            (float(lower_aux["x"]) - float(upper_aux["x"])) * vx
+            + (float(lower_aux["y"]) - float(upper_aux["y"])) * vy
+        )
+        ear = min(ear_primary, 0.5 * (ear_primary + (aux_span / eye_w)))
+    else:
+        ear = ear_primary
 
     if ear < BLINK_EAR_THRESHOLD or lid_span < 1e-4:
         return h_offset, 0.0, ear
@@ -79,7 +95,11 @@ def _project_iris_in_eye(
     lid_mid_x = 0.5 * (float(upper_lid["x"]) + float(lower_lid["x"]))
     lid_mid_y = 0.5 * (float(upper_lid["y"]) + float(lower_lid["y"]))
     proj_v = (ix - lid_mid_x) * vx + (iy - lid_mid_y) * vy
-    v_offset = float(np.clip((proj_v / (lid_span * 0.5)), -1.0, 1.0))
+
+    # Combine lid-normalized ratio and eye-width-anchored ratio (resists eyelid droop compression on Down gaze)
+    v_lid = float(np.clip((proj_v / (lid_span * 0.5)), -1.0, 1.0))
+    v_eye_w = float(np.clip((proj_v / (eye_w * 0.21)), -1.0, 1.0))
+    v_offset = float(np.clip(0.55 * v_lid + 0.45 * v_eye_w, -1.0, 1.0))
     return h_offset, v_offset, ear
 
 
@@ -95,7 +115,7 @@ def extract_gaze_sample(
             return landmarks[idx]
         return None
 
-    # Head pose proxy (horizontal yaw, vertical pitch)
+    # Head pose proxy (horizontal yaw, vertical pitch) used for occlusion gating & VOR damping
     yaw = 0.0
     pitch = 0.0
     nose, lc, rc = get_pt(1), get_pt(234), get_pt(454)
@@ -110,17 +130,23 @@ def extract_gaze_sample(
     if abs(yaw) > EXTREME_YAW_THRESHOLD:
         return {"valid": False, "reason": "extreme_head_turn", "yaw": yaw, "pitch": pitch}
 
-    # Right eye (image left): 33 -> 133, iris 468..472
-    r_iris = [get_pt(i) for i in (468,) if get_pt(i)]
+    # Right eye (image left): 33 -> 133, lids 159/145 (aux 158/153), iris center 468 + ring 469..472
+    r_iris = get_pt(468)
+    r_ring = [pt for pt in (get_pt(469), get_pt(470), get_pt(471), get_pt(472)) if pt]
     r_res = None
     if all(get_pt(i) for i in (33, 133, 159, 145)) and r_iris:
-        r_res = _project_iris_in_eye(get_pt(33), get_pt(133), get_pt(159), get_pt(145), r_iris)
+        r_res = _project_iris_in_eye(
+            get_pt(33), get_pt(133), get_pt(159), get_pt(145), r_iris, get_pt(158), get_pt(153), r_ring
+        )
 
-    # Left eye (image right): 362 -> 263, iris 473..477
-    l_iris = [get_pt(i) for i in (473,) if get_pt(i)]
+    # Left eye (image right): 362 -> 263, lids 386/374 (aux 385/380), iris center 473 + ring 474..477
+    l_iris = get_pt(473)
+    l_ring = [pt for pt in (get_pt(474), get_pt(475), get_pt(476), get_pt(477)) if pt]
     l_res = None
     if all(get_pt(i) for i in (362, 263, 386, 374)) and l_iris:
-        l_res = _project_iris_in_eye(get_pt(362), get_pt(263), get_pt(386), get_pt(374), l_iris)
+        l_res = _project_iris_in_eye(
+            get_pt(362), get_pt(263), get_pt(386), get_pt(374), l_iris, get_pt(385), get_pt(380), l_ring
+        )
 
     if r_res is None and l_res is None:
         return {"valid": False, "reason": "occlusion_or_missing_iris", "yaw": yaw, "pitch": pitch}
@@ -139,9 +165,15 @@ def extract_gaze_sample(
 
     binocular_diff = abs(r_res[0] - l_res[0]) if (r_res and l_res) else 0.0
 
-    # Fuse iris displacement with head pose orientation
-    h_combined = float(np.clip(h_raw + 0.55 * yaw, -1.0, 1.0))
-    v_combined = float(np.clip(v_raw + 0.45 * pitch, -1.0, 1.0))
+    # Estimate per-sample geometric reliability confidence in [0.2, 0.98]
+    ear_score = float(np.clip((mean_ear - BLINK_EAR_THRESHOLD) / 0.14, 0.25, 1.0))
+    bino_score = float(np.clip(1.0 - (binocular_diff / 0.55), 0.35, 1.0))
+    pose_score = float(np.clip(1.0 - (abs(yaw) / (EXTREME_YAW_THRESHOLD * 1.1)), 0.4, 1.0))
+    sample_conf = round(0.4 * ear_score + 0.35 * bino_score + 0.25 * pose_score, 3)
+
+    # Pure eye-in-socket signal is primary; light head damping resists minor natural head movement
+    h_combined = float(np.clip(h_raw + 0.18 * yaw, -1.0, 1.0))
+    v_combined = float(np.clip(v_raw + 0.15 * pitch, -1.0, 1.0))
 
     if abs(h_combined) <= CAMERA_H_THRESHOLD and abs(v_combined) <= CAMERA_V_THRESHOLD:
         direction = "Toward Camera"
@@ -162,10 +194,13 @@ def extract_gaze_sample(
         "on_expected_area": on_expected,
         "h_ratio": round(h_combined, 3),
         "v_ratio": round(v_combined, 3),
+        "iris_h_ratio": round(h_raw, 4),
+        "iris_v_ratio": round(v_raw, 4),
         "binocular_diff": round(binocular_diff, 3),
         "ear": round(mean_ear, 3),
         "yaw": round(yaw, 3),
         "pitch": round(pitch, 3),
+        "confidence": sample_conf,
     }
 
 

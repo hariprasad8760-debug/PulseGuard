@@ -112,6 +112,15 @@ export async function requestAnalysis(payload) {
   }
 }
 
+function buildAuthHeaders(extra = {}) {
+  const token = getAuthToken();
+  return {
+    Accept: 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra
+  };
+}
+
 export { API_BASE_URL };
 
 /**
@@ -128,10 +137,7 @@ export async function detectFaceFromFrame(frameBase64, roomCode = null) {
 
     const response = await fetch(`${API_BASE_URL}/api/face/detect`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
-      },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         frame_base64: frameBase64,
         room_code: roomCode
@@ -145,6 +151,8 @@ export async function detectFaceFromFrame(frameBase64, roomCode = null) {
       const errData = await response.json().catch(() => ({}));
       return {
         success: false,
+        statusCode: response.status,
+        forbidden: response.status === 403,
         error: errData.detail || `HTTP ${response.status}: ${response.statusText}`
       };
     }
@@ -177,10 +185,7 @@ export async function analyzeRPPGSequence(frames, fps = null, sessionId = null) 
 
     const response = await fetch(`${API_BASE_URL}/api/rppg/analyze`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
-      },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         frames,
         fps,
@@ -195,6 +200,8 @@ export async function analyzeRPPGSequence(frames, fps = null, sessionId = null) 
       const errData = await response.json().catch(() => ({}));
       return {
         success: false,
+        statusCode: response.status,
+        forbidden: response.status === 403,
         error: errData.detail || `HTTP ${response.status}: ${response.statusText}`
       };
     }
@@ -227,10 +234,7 @@ export async function analyzeDeepfakeFrame(frameBase64, boundingBox = null, sess
 
     const response = await fetch(`${API_BASE_URL}/api/deepfake/analyze`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
-      },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         frame_base64: frameBase64,
         bounding_box: boundingBox,
@@ -245,6 +249,8 @@ export async function analyzeDeepfakeFrame(frameBase64, boundingBox = null, sess
       const errData = await response.json().catch(() => ({}));
       return {
         success: false,
+        statusCode: response.status,
+        forbidden: response.status === 403,
         unavailable: response.status === 503,
         error: errData.detail || `HTTP ${response.status}: ${response.statusText}`
       };
@@ -265,7 +271,7 @@ export async function analyzeDeepfakeFrame(frameBase64, boundingBox = null, sess
 }
 
 /**
- * Shared JSON POST helper with timeout for AI endpoints.
+ * Shared JSON POST helper with timeout and Bearer auth headers for AI endpoints.
  */
 async function postAiJson(path, payload, timeoutMs = 8000, label = 'Analysis') {
   try {
@@ -274,10 +280,7 @@ async function postAiJson(path, payload, timeoutMs = 8000, label = 'Analysis') {
 
     const response = await fetch(`${API_BASE_URL}${path}`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
-      },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       signal: controller.signal
     });
@@ -288,6 +291,8 @@ async function postAiJson(path, payload, timeoutMs = 8000, label = 'Analysis') {
       const errData = await response.json().catch(() => ({}));
       return {
         success: false,
+        statusCode: response.status,
+        forbidden: response.status === 403,
         unavailable: response.status === 503,
         error: errData.detail || `HTTP ${response.status}: ${response.statusText}`
       };
@@ -312,7 +317,7 @@ export async function resetTemporalSession(sessionId, participantId = null) {
   try {
     await fetch(`${API_BASE_URL}/api/temporal/reset`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
     });
   } catch {
@@ -328,7 +333,7 @@ export async function resetLipSession(sessionId, participantId = null) {
   try {
     await fetch(`${API_BASE_URL}/api/lip/reset`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
     });
   } catch {
@@ -344,7 +349,7 @@ export async function resetGazeSession(sessionId, participantId = null) {
   try {
     await fetch(`${API_BASE_URL}/api/gaze/reset`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
     });
   } catch {
@@ -361,9 +366,9 @@ export async function getLatestRiskAssessment(sessionId, participantId = null) {
     const qs = participantId ? `?participant_id=${encodeURIComponent(participantId)}` : '';
     const response = await fetch(`${API_BASE_URL}/api/risk/latest/${encodeURIComponent(sessionId || 'default')}${qs}`, {
       method: 'GET',
-      headers: { Accept: 'application/json' }
+      headers: buildAuthHeaders()
     });
-    if (!response.ok) return { success: false, error: `HTTP ${response.status}` };
+    if (!response.ok) return { success: false, statusCode: response.status, error: `HTTP ${response.status}` };
     return { success: true, data: await response.json() };
   } catch (err) {
     return { success: false, error: err.message };
@@ -374,7 +379,7 @@ export async function resetRiskSession(sessionId, participantId = null) {
   try {
     await fetch(`${API_BASE_URL}/api/risk/reset`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
     });
   } catch {
@@ -390,7 +395,7 @@ export async function resetScreenSession(sessionId, sourceId = null) {
   try {
     await fetch(`${API_BASE_URL}/api/screen/reset`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ session_id: sessionId || 'default', source_id: sourceId })
     });
   } catch {
@@ -614,6 +619,83 @@ export async function fetchInterviewHistory() {
 
 export async function fetchInterviewDetail(interviewId) {
   return authenticatedFetchJson(`/api/interviews/${encodeURIComponent(interviewId)}`, { method: 'GET' });
+}
+
+export const INTERVIEW_ANALYSIS_OPTIONS = [
+  { key: 'face_liveness', label: 'Face & PhysNet rPPG Liveness', shortLabel: 'Face & Liveness' },
+  { key: 'deepfake', label: 'Deepfake CNN Detection', shortLabel: 'Deepfake CNN' },
+  { key: 'temporal', label: 'Temporal & Head Pose Analysis', shortLabel: 'Temporal & Head' },
+  { key: 'lip', label: 'Lip Movement Analysis', shortLabel: 'Lip Movement' },
+  { key: 'screen', label: 'Screen Analysis', shortLabel: 'Screen Analysis' },
+  { key: 'eye', label: 'Eye Calibration & Eye Alerts', shortLabel: 'Eye Analysis' },
+  { key: 'voice', label: 'Voice Baseline & Voice Alerts', shortLabel: 'Voice Analysis' }
+];
+
+export const ALL_ANALYSIS_KEYS = INTERVIEW_ANALYSIS_OPTIONS.map((opt) => opt.key);
+
+export async function deleteInterviewHistory(interviewId) {
+  return authenticatedFetchJson(`/api/interviews/${encodeURIComponent(interviewId)}`, { method: 'DELETE' });
+}
+
+export async function bulkDeleteInterviewHistory(interviewIds) {
+  return authenticatedFetchJson('/api/interviews/bulk-delete', {
+    method: 'POST',
+    body: JSON.stringify({ interview_ids: interviewIds })
+  });
+}
+
+export async function fetchRoomParticipants(roomCode) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/participants`, { method: 'GET' });
+}
+
+export async function updateRoomSecurityPermission(roomCode, targetUserId, canViewSecurity) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/permissions`, {
+    method: 'POST',
+    body: JSON.stringify({
+      target_user_id: Number(targetUserId),
+      can_view_security: Boolean(canViewSecurity)
+    })
+  });
+}
+
+export async function fetchMyRoomPermissions(roomCode) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/my-permissions`, { method: 'GET' });
+}
+
+export async function verifyEyeCalibrationStep(payload) {
+  return postAiJson('/api/calibration/eye/step', payload, 8000, 'Eye calibration');
+}
+
+export async function monitorEyeCalibration(payload) {
+  return postAiJson('/api/calibration/eye/monitor', payload, 6000, 'Eye monitor');
+}
+
+export async function resetEyeCalibration(sessionId, participantId = null) {
+  try {
+    await fetch(`${API_BASE_URL}/api/calibration/eye/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
+    });
+  } catch {}
+}
+
+export async function enrollVoiceBaseline(payload) {
+  return postAiJson('/api/voice/baseline', payload, 12000, 'Voice baseline');
+}
+
+export async function verifyVoiceSegment(payload) {
+  return postAiJson('/api/voice/verify', payload, 8000, 'Voice verification');
+}
+
+export async function resetVoiceBaseline(sessionId, participantId = null) {
+  try {
+    await fetch(`${API_BASE_URL}/api/voice/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
+    });
+  } catch {}
 }
 
 

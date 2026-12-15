@@ -1,7 +1,12 @@
 """PulseGuard AI - Shared Screen Analysis API Routes."""
 import asyncio
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
+from app.core.database import get_db
+from app.core.permissions import verify_room_security_access
+from app.db.models import User
+from app.routes.auth import get_current_user
 from app.schemas.screen import (
     ScreenAnalyzeRequest,
     ScreenAnalyzeResponse,
@@ -22,7 +27,12 @@ router = APIRouter(prefix="/screen", tags=["Shared Screen Analysis"])
         "ONLY the interviewer-selected active WebRTC shared-screen source."
     ),
 )
-async def analyze_screen(payload: ScreenAnalyzeRequest) -> ScreenAnalyzeResponse:
+async def analyze_screen(
+    payload: ScreenAnalyzeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ScreenAnalyzeResponse:
+    verify_room_security_access(db, current_user, payload.session_id)
     if not payload.source_id or not payload.source_id.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -47,7 +57,12 @@ async def analyze_screen(payload: ScreenAnalyzeRequest) -> ScreenAnalyzeResponse
     summary="Reset Screen Analysis State",
     description="Clears baseline frame hashes when selected source changes or screen sharing stops.",
 )
-async def reset_screen_state(payload: ScreenResetRequest):
+async def reset_screen_state(
+    payload: ScreenResetRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    verify_room_security_access(db, current_user, payload.session_id)
     cleared = screen_analysis_service.reset_source(
         session_id=payload.session_id,
         source_id=payload.source_id,

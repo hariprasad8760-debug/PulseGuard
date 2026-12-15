@@ -1,7 +1,12 @@
 """PulseGuard AI - Eye Gaze Tracking API Route (Step 5)."""
 import asyncio
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
+from app.core.database import get_db
+from app.core.permissions import verify_room_security_access
+from app.db.models import User
+from app.routes.auth import get_current_user
 from app.schemas.gaze import GazeAnalyzeRequest, GazeAnalyzeResponse, GazeResetRequest
 from app.services.eye_gaze_service import eye_gaze_service
 
@@ -20,7 +25,12 @@ MAX_GAZE_FRAMES = 128
         "and tracks duration spent looking away from expected viewing area using MediaPipe iris landmarks."
     ),
 )
-async def analyze_gaze(payload: GazeAnalyzeRequest) -> GazeAnalyzeResponse:
+async def analyze_gaze(
+    payload: GazeAnalyzeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GazeAnalyzeResponse:
+    verify_room_security_access(db, current_user, payload.session_id)
     if not payload.frames:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -43,7 +53,12 @@ async def analyze_gaze(payload: GazeAnalyzeRequest) -> GazeAnalyzeResponse:
 
 
 @router.post("/reset", status_code=status.HTTP_200_OK, summary="Reset Session Eye Gaze Buffer")
-async def reset_gaze_history(payload: GazeResetRequest):
+async def reset_gaze_history(
+    payload: GazeResetRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    verify_room_security_access(db, current_user, payload.session_id)
     cleared = eye_gaze_service.reset_session(
         session_id=payload.session_id,
         participant_id=payload.participant_id,

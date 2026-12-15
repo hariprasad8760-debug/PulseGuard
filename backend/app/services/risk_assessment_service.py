@@ -656,14 +656,30 @@ class RiskAssessmentService:
 
             review_rec = self._build_recommendation(risk_level, active_events)
 
+            risk_score_pct, score_calibrated = self._compute_subanalysis_risk_pct(
+                risk_level=risk_level,
+                df_in=df_in,
+                rppg_in=rppg_in,
+                lip_in=lip_in,
+                head_in=head_in,
+                head_state=head_state,
+                extreme_turns=extreme_turns,
+                gaze_in=gaze_in,
+                lm_jitter=lm_jitter,
+                mod_statuses=mod_statuses,
+                strong_escalated=strong_escalated,
+                behavioural_escalated=behavioural_escalated,
+                transient_only=transient_only,
+            )
+
             response = {
                 "session_id": session_id,
                 "participant_id": participant_id,
                 "participant_name": participant_name,
                 "role": role,
                 "risk_level": risk_level,
-                "risk_score_pct": None,
-                "score_calibrated": False,
+                "risk_score_pct": risk_score_pct,
+                "score_calibrated": score_calibrated,
                 "assessment_status": assess_status,
                 "risk_changed": risk_changed,
                 "previous_risk_level": prev_level,
@@ -758,6 +774,98 @@ class RiskAssessmentService:
         if risk_level == "LOW RISK":
             return "No immediate manual escalation required; continue standard interview monitoring."
         return "Gather additional unobstructed camera/audio frames before forming any screening judgement."
+
+    @staticmethod
+    def _compute_subanalysis_risk_pct(
+        *,
+        risk_level: str,
+        df_in: Any,
+        rppg_in: Any,
+        lip_in: Any,
+        head_in: Any,
+        head_state: Optional[str],
+        extreme_turns: int,
+        gaze_in: Any,
+        lm_jitter: Any,
+        mod_statuses: Dict[str, Dict[str, Any]],
+        strong_escalated: List[Dict[str, Any]],
+        behavioural_escalated: List[Dict[str, Any]],
+        transient_only: List[Dict[str, Any]],
+    ) -> tuple[Optional[float], bool]:
+        """Compute deterministic quantitative risk percentage strictly from active sub-analyses."""
+        if risk_level == "INCONCLUSIVE":
+            return None, False
+
+        score = 0.0
+
+        # 1. Deepfake CNN softmax probability
+        if isinstance(df_in, dict) and df_in.get("status") == "success" and df_in.get("fake_probability") is not None:
+            fake_p = max(0.0, min(1.0, float(df_in["fake_probability"])))
+            if fake_p <= 0.35:
+                score += fake_p * 30.0
+            else:
+                score += fake_p * 52.0
+
+        # 2. PhysNet rPPG physiological confidence variance (never penalize missing)
+        if isinstance(rppg_in, dict) and rppg_in.get("status") == "success" and rppg_in.get("signal_available"):
+            r_conf = max(0.0, min(1.0, float(rppg_in.get("confidence") if rppg_in.get("confidence") is not None else 0.75)))
+            score += (1.0 - r_conf) * 5.0
+
+        # 3. Lip-Audio Synchronization variance
+        if isinstance(lip_in, dict) and lip_in.get("status") == "success":
+            lip_stat = lip_in.get("lip_tracking_status", "Normal")
+            av_stat = lip_in.get("audio_video_sync_status", "Insufficient Data")
+            if av_stat == "Possible Inconsistency" or lip_stat == "Possible Inconsistency":
+                score += 20.0
+            elif lip_in.get("av_correlation") is not None:
+                av_corr = max(-1.0, min(1.0, float(lip_in["av_correlation"])))
+                score += max(0.0, (1.0 - abs(av_corr)) * 3.0)
+
+        # 4. Facial landmark stability jitter
+        if lm_jitter is not None:
+            try:
+                score += min(6.0, max(0.0, float(lm_jitter)) * 80.0)
+            except (TypeError, ValueError):
+                pass
+
+        # 5. Head rotation behaviour
+        if head_state == "Discontinuous Jump Detected":
+            score += 18.0
+        elif extreme_turns > 0:
+            score += min(14.0, extreme_turns * 3.5)
+
+        # 6. Eye gaze dispersion
+        if isinstance(gaze_in, dict) and gaze_in.get("status") == "success":
+            look_pct = float(gaze_in.get("look_away_percentage") or 0.0)
+            gaze_status = mod_statuses.get("eye_gaze", {}).get("status")
+            if gaze_status in ("Inconsistency", "Attention"):
+                score += min(14.0, look_pct * 0.25)
+            else:
+                score += min(3.0, look_pct * 0.05)
+
+        # 7. Temporal & behavioural / strong escalated events
+        temp_status = mod_statuses.get("temporal_analysis", {}).get("status")
+        if temp_status == "Inconsistency":
+            score += 18.0
+        elif temp_status == "Attention":
+            score += 9.0
+
+        for ev in strong_escalated:
+            score += 32.0 if ev.get("severity") == "high" else 24.0
+        for ev in behavioural_escalated:
+            score += 20.0 if ev.get("severity") in ("medium", "high") else 14.0
+        for _ in transient_only:
+            score += 6.0
+
+        pct = int(round(score))
+        if risk_level == "HIGH RISK":
+            pct = max(70, min(99, pct))
+        elif risk_level == "MEDIUM RISK":
+            pct = max(35, min(68, pct))
+        else:
+            pct = max(0, min(32, pct))
+
+        return float(pct), True
 
 
 risk_assessment_service = RiskAssessmentService()

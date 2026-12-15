@@ -1,7 +1,12 @@
 """PulseGuard AI - Lip Movement & Audio-Video Sync API Route (Step 5)."""
 import asyncio
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
+from app.core.database import get_db
+from app.core.permissions import verify_room_security_access
+from app.db.models import User
+from app.routes.auth import get_current_user
 from app.schemas.lip import LipAnalyzeRequest, LipAnalyzeResponse, LipResetRequest
 from app.services.lip_analysis_service import lip_analysis_service
 
@@ -20,7 +25,12 @@ MAX_LIP_FRAMES = 128
         "opening/closing motion envelopes against microphone audio RMS energy."
     ),
 )
-async def analyze_lip(payload: LipAnalyzeRequest) -> LipAnalyzeResponse:
+async def analyze_lip(
+    payload: LipAnalyzeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> LipAnalyzeResponse:
+    verify_room_security_access(db, current_user, payload.session_id)
     if not payload.frames:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -46,7 +56,12 @@ async def analyze_lip(payload: LipAnalyzeRequest) -> LipAnalyzeResponse:
 
 
 @router.post("/reset", status_code=status.HTTP_200_OK, summary="Reset Session Lip/Audio Buffer")
-async def reset_lip_history(payload: LipResetRequest):
+async def reset_lip_history(
+    payload: LipResetRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    verify_room_security_access(db, current_user, payload.session_id)
     cleared = lip_analysis_service.reset_session(
         session_id=payload.session_id,
         participant_id=payload.participant_id,

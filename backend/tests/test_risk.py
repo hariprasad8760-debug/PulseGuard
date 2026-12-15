@@ -12,10 +12,15 @@ Covers:
 9. GET /api/risk/latest/{session_id} and POST /api/risk/reset
 """
 from starlette.testclient import TestClient
+from app.core.database import init_db
 from app.main import app
 from app.services.risk_assessment_service import risk_assessment_service
 
+init_db()
 client = TestClient(app)
+_login = client.post("/api/auth/login", json={"email": "dr.jane.doe@pulseguard.ai", "password": "PulseGuard2026!"})
+if _login.status_code == 200:
+    client.headers.update({"Authorization": f"Bearer {_login.json()['token']}"})
 
 
 def _normal_payload(session_id="risk-test", participant_id="cand-1", ts=1000.0):
@@ -50,8 +55,9 @@ def test_risk_all_normal_returns_low_risk():
     assert res.status_code == 200
     d = res.json()
     assert d["risk_level"] == "LOW RISK"
-    assert d["score_calibrated"] is False
-    assert d["risk_score_pct"] is None
+    assert d["score_calibrated"] is True
+    assert isinstance(d["risk_score_pct"], (int, float))
+    assert 0 <= d["risk_score_pct"] <= 32
     assert d["assessment_status"] == "ready"
     assert d["event_count"] == 0
     assert len(d["module_status"]) == 8
@@ -96,8 +102,9 @@ def test_risk_isolated_vs_repeated_cnn_and_multi_indicator_escalation():
     p1["deepfake_cnn"] = {"status": "success", "prediction": "Potentially Manipulated", "fake_probability": 0.85, "real_probability": 0.15, "confidence": 0.85, "confidence_calibrated": False, "analyzed_at_ms": 2500.0}
     r1 = client.post("/api/risk/assess", json=p1).json()
     assert r1["risk_level"] == "LOW RISK"
-    assert r1["score_calibrated"] is False
-    assert r1["risk_score_pct"] is None
+    assert r1["score_calibrated"] is True
+    assert 0 <= r1["risk_score_pct"] <= 32
+    assert r1["risk_score_pct"] > r0["risk_score_pct"]
     assert r1["risk_changed"] is False
 
     # 3. Repeated CNN manipulation on second frame -> MEDIUM RISK & risk_changed=True
@@ -105,7 +112,8 @@ def test_risk_isolated_vs_repeated_cnn_and_multi_indicator_escalation():
     p2["deepfake_cnn"] = {"status": "success", "prediction": "Potentially Manipulated", "fake_probability": 0.88, "real_probability": 0.12, "confidence": 0.88, "confidence_calibrated": False, "analyzed_at_ms": 4200.0}
     r2 = client.post("/api/risk/assess", json=p2).json()
     assert r2["risk_level"] == "MEDIUM RISK"
-    assert r2["score_calibrated"] is False
+    assert r2["score_calibrated"] is True
+    assert 35 <= r2["risk_score_pct"] <= 68
     assert r2["risk_changed"] is True
     assert r2["previous_risk_level"] == "LOW RISK"
     assert r2["change_reason"] is not None
@@ -120,7 +128,8 @@ def test_risk_isolated_vs_repeated_cnn_and_multi_indicator_escalation():
     p3["lip_audio_sync"] = {"status": "success", "lip_tracking_status": "Normal", "audio_video_sync_status": "Possible Inconsistency", "estimated_av_offset_ms": 450.0, "av_correlation": 0.45, "confidence": 0.8, "window_duration_ms": 2200.0, "timestamp_ms": 7000.0, "message": "Audio-video delay detected (~450 ms)."}
     r3 = client.post("/api/risk/assess", json=p3).json()
     assert r3["risk_level"] == "HIGH RISK"
-    assert r3["score_calibrated"] is False
+    assert r3["score_calibrated"] is True
+    assert 70 <= r3["risk_score_pct"] <= 99
     assert r3["risk_changed"] is True
     assert r3["event_count"] >= 2
 

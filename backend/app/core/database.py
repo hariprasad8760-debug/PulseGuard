@@ -140,6 +140,20 @@ def init_db(force: bool = False) -> bool:
             with SessionLocal() as db:
                 db.execute(text("SELECT 1"))
                 db.execute(text("ALTER TABLE user_sessions MODIFY COLUMN expires_at DOUBLE NOT NULL"))
+                rp_cols = {c["name"] for c in inspect(engine).get_columns("room_participants")}
+                if "can_view_security" not in rp_cols:
+                    db.execute(
+                        text("ALTER TABLE room_participants ADD COLUMN can_view_security TINYINT(1) NOT NULL DEFAULT 0")
+                    )
+                ir_cols = {c["name"] for c in inspect(engine).get_columns("interview_rooms")}
+                if "room_mode" not in ir_cols:
+                    db.execute(
+                        text("ALTER TABLE interview_rooms ADD COLUMN room_mode VARCHAR(24) NOT NULL DEFAULT 'interview'")
+                    )
+                if "enabled_analyses" not in ir_cols:
+                    db.execute(
+                        text("ALTER TABLE interview_rooms ADD COLUMN enabled_analyses VARCHAR(512) NULL")
+                    )
                 db.commit()
                 seed_default_users(db)
             _db_initialized = True

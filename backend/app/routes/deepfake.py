@@ -1,8 +1,13 @@
 """PulseGuard AI - Deepfake Detection CNN API Route."""
 import asyncio
 import logging
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
 
+from app.core.database import get_db
+from app.core.permissions import verify_room_security_access
+from app.db.models import User
+from app.routes.auth import get_current_user
 from app.schemas.deepfake import DeepfakeAnalyzeRequest, DeepfakeAnalyzeResponse
 from app.services.deepfake_service import deepfake_service
 
@@ -24,8 +29,13 @@ MAX_FRAME_PAYLOAD_BYTES = 5 * 1024 * 1024  # 5MB safeguard
         "processing latency, and scientific uncertainty notes."
     ),
 )
-async def analyze_deepfake(payload: DeepfakeAnalyzeRequest) -> DeepfakeAnalyzeResponse:
+async def analyze_deepfake(
+    payload: DeepfakeAnalyzeRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DeepfakeAnalyzeResponse:
     """Evaluates a single captured frame using the pretrained EfficientNet-B4 CNN."""
+    verify_room_security_access(db, current_user, payload.session_id)
     if not payload.frame_base64 or not payload.frame_base64.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

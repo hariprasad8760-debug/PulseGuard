@@ -12,10 +12,15 @@ import cv2
 import pytest
 from starlette.testclient import TestClient
 
+from app.core.database import init_db
 from app.main import app
 from app.services.rppg_service import rppg_service
 
+init_db()
 client = TestClient(app)
+_login = client.post("/api/auth/login", json={"email": "dr.jane.doe@pulseguard.ai", "password": "PulseGuard2026!"})
+if _login.status_code == 200:
+    client.headers.update({"Authorization": f"Bearer {_login.json()['token']}"})
 
 
 def generate_synthetic_frame_b64(width=64, height=64, color=(180, 140, 120)):

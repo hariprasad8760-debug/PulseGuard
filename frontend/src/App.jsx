@@ -8,14 +8,16 @@ import SettingsPage from './pages/SettingsPage';
 import LoginPage from './pages/LoginPage';
 import CallScreen from './components/CallScreen';
 import PostLoginSplash from './components/PostLoginSplash';
+import PreInterviewVerification from './components/PreInterviewVerification';
 import InterviewHistoryDashboard from './components/InterviewHistoryDashboard';
-import { getCurrentUser, logoutUser, verifyAuthSession, leaveRoomRecord } from './services/api';
+import { getCurrentUser, logoutUser, verifyAuthSession, leaveRoomRecord, ALL_ANALYSIS_KEYS } from './services/api';
 import { refreshSocketAuth } from './services/socket';
 
 export default function App() {
   const [currentPage, setCurrentPage] = useState('home'); // 'home' | 'security' | 'how-it-works' | 'about' | 'settings' | 'login' | 'register'
-  const [currentScreen, setCurrentScreen] = useState('page'); // 'page' | 'call'
+  const [currentScreen, setCurrentScreen] = useState('page'); // 'page' | 'verification' | 'call'
   const [roomData, setRoomData] = useState(null); // { roomCode, userName, isHost }
+  const [preVerifiedStream, setPreVerifiedStream] = useState(null);
   
   // Authenticated user state (null = Guest Participant mode)
   const [currentUser, setCurrentUser] = useState(() => getCurrentUser());
@@ -69,14 +71,54 @@ export default function App() {
       setCurrentPage('login');
       return;
     }
-    setRoomData(data);
+    setPreVerifiedStream(null);
+    const roomMode = data?.roomMode === 'normal' ? 'normal' : 'interview';
+    const enabledAnalyses =
+      roomMode === 'normal'
+        ? []
+        : Array.isArray(data?.enabledAnalyses)
+        ? data.enabledAnalyses
+        : ALL_ANALYSIS_KEYS;
+
+    const normalizedRoom = {
+      ...data,
+      roomMode,
+      enabledAnalyses
+    };
+    setRoomData(normalizedRoom);
+
+    const needsPreVerification =
+      !normalizedRoom.isHost &&
+      roomMode === 'interview' &&
+      (enabledAnalyses.includes('eye') || enabledAnalyses.includes('voice'));
+
+    if (needsPreVerification) {
+      // Candidate enters pre-interview verification strictly for selected Eye and/or Voice options
+      setCurrentScreen('verification');
+    } else {
+      setCurrentScreen('call');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleVerificationComplete = (verifiedStream) => {
+    setPreVerifiedStream(verifiedStream || null);
     setCurrentScreen('call');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleVerificationCancel = () => {
+    setPreVerifiedStream(null);
+    setRoomData(null);
+    setCurrentScreen('page');
+    setCurrentPage('home');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleLeaveCall = async () => {
     const activeRoom = roomData;
     setRoomData(null);
+    setPreVerifiedStream(null);
     setCurrentScreen('page');
     setCurrentPage('home');
     if (activeRoom?.roomCode) {
@@ -130,6 +172,8 @@ export default function App() {
   };
 
   const isInCall = currentScreen === 'call';
+  const isPreVerifying = currentScreen === 'verification';
+  const hideChrome = isInCall || isPreVerifying;
   const isAuthPage = !currentUser && (currentPage === 'login' || currentPage === 'register');
 
   // Dedicated Login / Register View when Guest selects Login or Register
@@ -155,8 +199,8 @@ export default function App() {
         <PostLoginSplash onComplete={() => setShowPostLoginSplash(false)} />
       )}
 
-      {/* Global Navigation Header — hidden during video call for true full-screen immersion */}
-      {!isInCall && (
+      {/* Global Navigation Header — hidden during video call and pre-interview verification */}
+      {!hideChrome && (
         <Header
           currentPage={currentPage}
           onNavigate={handleNavigate}
@@ -169,10 +213,19 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className={`flex-1 flex flex-col ${isInCall ? 'overflow-hidden' : ''}`}>
-        {isInCall && roomData && currentUser ? (
+        {isPreVerifying && roomData && currentUser ? (
+          <PreInterviewVerification
+            roomData={roomData}
+            candidateName={currentUser.name || roomData.userName}
+            onVerificationComplete={handleVerificationComplete}
+            onCancel={handleVerificationCancel}
+          />
+        ) : isInCall && roomData && currentUser ? (
           /* CallScreen takes 100% of the viewport with its own compact internal call bar */
           <CallScreen
             roomData={roomData}
+            initialStream={preVerifiedStream}
+            candidateId={currentUser.name || roomData.userName}
             onLeaveCall={handleLeaveCall}
           />
         ) : (
@@ -229,8 +282,8 @@ export default function App() {
         )}
       </main>
 
-      {/* Footer — hidden during call */}
-      {!isInCall && <Footer onNavigate={handleNavigate} />}
+      {/* Footer — hidden during call and pre-interview verification */}
+      {!hideChrome && <Footer onNavigate={handleNavigate} />}
     </div>
   );
 }

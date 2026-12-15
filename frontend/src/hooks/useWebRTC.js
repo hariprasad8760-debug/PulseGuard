@@ -9,7 +9,7 @@ const ICE_SERVERS = {
   ]
 };
 
-export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
+export function useWebRTC({ roomCode, userName, isHost, initialStream = null, onCallEnded }) {
   const socket = getSocket();
 
   // Streams
@@ -42,6 +42,8 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
   const iceCandidatesQueueRef = useRef(new Map());
   // Map of peerId -> peerName
   const peerNamesRef = useRef(new Map());
+  // Map of peerId -> { userId, isHost }
+  const peerMetaRef = useRef(new Map());
   const localStreamRef = useRef(null);
 
   // Screen sharing refs (separate from camera/mic so ongoing video/audio call never breaks)
@@ -70,9 +72,27 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
     setRemoteScreenShares(resolved);
   }, []);
 
-  // 1. Acquire Local Media (Camera & Mic)
+  // 1. Acquire Local Media (Reuse pre-verified MediaStream if already captured seamlessly)
   const initLocalMedia = useCallback(async () => {
     setPermissionError(null);
+
+    if (
+      initialStream &&
+      typeof initialStream.getTracks === 'function' &&
+      initialStream.getTracks().some((t) => t.readyState === 'live')
+    ) {
+      localStreamRef.current = initialStream;
+      setLocalStream(initialStream);
+      if (isHost) {
+        setCallStatus('waiting-peer');
+        setStatusMessage('Waiting for participants to join (up to 5)...');
+      } else {
+        setCallStatus('connecting');
+        setStatusMessage('Connecting to room...');
+      }
+      return initialStream;
+    }
+
     setCallStatus('requesting-media');
     setStatusMessage('Requesting camera and microphone access...');
 
@@ -123,7 +143,7 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       setStatusMessage('Permission Denied');
       return null;
     }
-  }, [isHost]);
+  }, [initialStream, isHost]);
 
   // Helper to create or get an RTCPeerConnection for a given peer
   const getOrCreatePeerConnection = useCallback((targetPeerId, targetPeerName) => {
@@ -174,13 +194,21 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
         remoteCameraStreamIdsRef.current.set(targetPeerId, stream.id);
         setRemotePeers((prev) => {
           const name = peerNamesRef.current.get(targetPeerId) || targetPeerName || 'Participant';
+          const meta = peerMetaRef.current.get(targetPeerId) || {};
+          const entry = {
+            peerId: targetPeerId,
+            peerName: name,
+            userId: meta.userId || null,
+            isHost: Boolean(meta.isHost),
+            stream
+          };
           const existingIndex = prev.findIndex((p) => p.peerId === targetPeerId);
           if (existingIndex >= 0) {
             const updated = [...prev];
-            updated[existingIndex] = { peerId: targetPeerId, peerName: name, stream };
+            updated[existingIndex] = entry;
             return updated;
           }
-          return [...prev, { peerId: targetPeerId, peerName: name, stream }];
+          return [...prev, entry];
         });
         setCallStatus('connected');
       }
@@ -244,15 +272,17 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       if (data && data.existingPeers && Array.isArray(data.existingPeers)) {
         data.existingPeers.forEach((p) => {
           peerNamesRef.current.set(p.peerId, p.peerName);
+          peerMetaRef.current.set(p.peerId, { userId: p.userId || null, isHost: Boolean(p.isHost) });
           initiateOfferToPeer(p.peerId, p.peerName);
         });
       }
     };
 
     // B. Participant joins the room
-    const handleUserJoined = ({ peerId, peerName }) => {
+    const handleUserJoined = ({ peerId, peerName, userId, isHost: peerIsHost }) => {
       console.log('[Socket] New participant joined:', peerName, peerId);
       peerNamesRef.current.set(peerId, peerName);
+      peerMetaRef.current.set(peerId, { userId: userId || null, isHost: Boolean(peerIsHost) });
       // We wait for the joining peer to send the offer
     };
 
@@ -352,6 +382,7 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       }
       iceCandidatesQueueRef.current.delete(disconnectedId);
       peerNamesRef.current.delete(disconnectedId);
+      peerMetaRef.current.delete(disconnectedId);
       remoteCameraStreamIdsRef.current.delete(disconnectedId);
 
       setRemotePeers((prev) => prev.filter((p) => p.peerId !== disconnectedId));
@@ -409,10 +440,11 @@ export function useWebRTC({ roomCode, userName, isHost, onCallEnded }) {
       // If joining user, emit join-room with active auth token to get existingPeers
       if (!isHost) {
         const token = localStorage.getItem('pg_auth_token') || '';
-        socket.emit('join-room', { roomCode, userName, token }, (response) => {
+        socket.emit('join-room', { roomCode, userName, token, isHost: false, forceParticipant: true }, (response) => {
           if (response && response.success && response.existingPeers) {
             response.existingPeers.forEach((p) => {
               peerNamesRef.current.set(p.peerId, p.peerName);
+              peerMetaRef.current.set(p.peerId, { userId: p.userId || null, isHost: Boolean(p.isHost) });
               initiateOfferToPeer(p.peerId, p.peerName);
             });
           } else if (response && (response.error === 'auth_required' || response.error === 'session_expired')) {

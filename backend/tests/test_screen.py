@@ -4,10 +4,15 @@ import cv2
 import numpy as np
 from starlette.testclient import TestClient
 
+from app.core.database import init_db
 from app.main import app
 from app.services.screen_analysis_service import screen_analysis_service
 
+init_db()
 client = TestClient(app)
+_login = client.post("/api/auth/login", json={"email": "dr.jane.doe@pulseguard.ai", "password": "PulseGuard2026!"})
+if _login.status_code == 200:
+    client.headers.update({"Authorization": f"Bearer {_login.json()['token']}"})
 
 
 def _encode_bgr(img: np.ndarray) -> str:

@@ -14,6 +14,7 @@ from app.routes.screen import router as screen_router
 from app.routes.auth import router as auth_router
 from app.routes.rooms import router as rooms_router
 from app.routes.interviews import router as interviews_router
+from app.routes.verification import router as verification_router
 
 api_router = APIRouter(prefix="/api")
 api_router.include_router(health_router)
@@ -30,5 +31,6 @@ api_router.include_router(screen_router)
 api_router.include_router(auth_router)
 api_router.include_router(rooms_router)
 api_router.include_router(interviews_router)
+api_router.include_router(verification_router)
 
 __all__ = ["api_router"]

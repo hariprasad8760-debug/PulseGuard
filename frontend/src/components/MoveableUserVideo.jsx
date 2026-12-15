@@ -12,33 +12,60 @@ export default function MoveableUserVideo({
 }) {
   const videoRef = useRef(null);
   const cardRef = useRef(null);
+  const hasDraggedRef = useRef(false);
 
-  // Position state: null initially until container size is known, then positioned at top-right
-  const [position, setPosition] = useState({ x: 24, y: 24 });
+  // Position state: defaults to top edge, snapped to top-right once stage width is measured
+  const [position, setPosition] = useState({ x: 16, y: 12 });
   const [isDragging, setIsDragging] = useState(false);
-  const dragStartRef = useRef({ mouseX: 0, mouseY: 0, startX: 24, startY: 24 });
+  const dragStartRef = useRef({ mouseX: 0, mouseY: 0, startX: 16, startY: 12 });
 
-  // Attach media stream
+  // Attach media stream cleanly without resetting active playback
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
+    const el = videoRef.current;
+    if (el && stream) {
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      el.play().catch(() => {});
     }
   }, [stream]);
 
-  // Initial positioning: snap to top-right of container on mount
+  // Initial top-right positioning + dynamic clamping when stage resizes (e.g., AI panel opens)
   useEffect(() => {
-    if (containerRef?.current && cardRef?.current) {
-      const containerRect = containerRef.current.getBoundingClientRect();
-      const cardRect = cardRef.current.getBoundingClientRect();
-      const initialX = Math.max(16, containerRect.width - cardRect.width - 24);
-      const initialY = 24;
-      setPosition({ x: initialX, y: initialY });
+    const syncPosition = () => {
+      if (!containerRef?.current || !cardRef?.current) return;
+      const cRect = containerRef.current.getBoundingClientRect();
+      const wRect = cardRef.current.getBoundingClientRect();
+      if (cRect.width <= 0 || wRect.width <= 0) return;
+
+      const maxX = Math.max(10, cRect.width - wRect.width - 12);
+      const maxY = Math.max(10, cRect.height - wRect.height - 12);
+
+      if (!hasDraggedRef.current) {
+        setPosition({ x: maxX, y: 10 });
+      } else {
+        setPosition((prev) => ({
+          x: Math.max(10, Math.min(maxX, prev.x)),
+          y: Math.max(10, Math.min(maxY, prev.y))
+        }));
+      }
+    };
+
+    syncPosition();
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined' && containerRef?.current) {
+      ro = new ResizeObserver(syncPosition);
+      ro.observe(containerRef.current);
     }
+    window.addEventListener('resize', syncPosition);
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', syncPosition);
+    };
   }, [containerRef]);
 
   // Mouse Drag Handlers
   const handleMouseDown = (e) => {
-    // Prevent dragging when clicking interactive buttons
     if (e.target.closest('button')) return;
     e.preventDefault();
 
@@ -55,6 +82,7 @@ export default function MoveableUserVideo({
   const handleTouchStart = (e) => {
     if (e.target.closest('button')) return;
     const touch = e.touches[0];
+    if (!touch) return;
     setIsDragging(true);
     dragStartRef.current = {
       mouseX: touch.clientX,
@@ -65,10 +93,12 @@ export default function MoveableUserVideo({
   };
 
   useEffect(() => {
-    const handleMouseMove = (e) => {
-      if (!isDragging) return;
-      const dx = e.clientX - dragStartRef.current.mouseX;
-      const dy = e.clientY - dragStartRef.current.mouseY;
+    const clampAndSet = (clientX, clientY) => {
+      const dx = clientX - dragStartRef.current.mouseX;
+      const dy = clientY - dragStartRef.current.mouseY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        hasDraggedRef.current = true;
+      }
 
       let nextX = dragStartRef.current.startX + dx;
       let nextY = dragStartRef.current.startY + dy;
@@ -76,30 +106,22 @@ export default function MoveableUserVideo({
       if (containerRef?.current && cardRef?.current) {
         const cRect = containerRef.current.getBoundingClientRect();
         const wRect = cardRef.current.getBoundingClientRect();
-        nextX = Math.max(12, Math.min(cRect.width - wRect.width - 12, nextX));
-        nextY = Math.max(12, Math.min(cRect.height - wRect.height - 12, nextY));
+        nextX = Math.max(10, Math.min(Math.max(10, cRect.width - wRect.width - 10), nextX));
+        nextY = Math.max(10, Math.min(Math.max(10, cRect.height - wRect.height - 10), nextY));
       }
 
       setPosition({ x: nextX, y: nextY });
     };
 
+    const handleMouseMove = (e) => {
+      if (!isDragging) return;
+      clampAndSet(e.clientX, e.clientY);
+    };
+
     const handleTouchMove = (e) => {
       if (!isDragging) return;
       const touch = e.touches[0];
-      const dx = touch.clientX - dragStartRef.current.mouseX;
-      const dy = touch.clientY - dragStartRef.current.mouseY;
-
-      let nextX = dragStartRef.current.startX + dx;
-      let nextY = dragStartRef.current.startY + dy;
-
-      if (containerRef?.current && cardRef?.current) {
-        const cRect = containerRef.current.getBoundingClientRect();
-        const wRect = cardRef.current.getBoundingClientRect();
-        nextX = Math.max(12, Math.min(cRect.width - wRect.width - 12, nextX));
-        nextY = Math.max(12, Math.min(cRect.height - wRect.height - 12, nextY));
-      }
-
-      setPosition({ x: nextX, y: nextY });
+      if (touch) clampAndSet(touch.clientX, touch.clientY);
     };
 
     const handleMouseUp = () => {
@@ -126,28 +148,34 @@ export default function MoveableUserVideo({
   return (
     <div
       ref={cardRef}
+      data-testid="local-pip-video"
       style={{
         transform: `translate3d(${position.x}px, ${position.y}px, 0)`,
         touchAction: 'none'
       }}
-      className={`absolute top-0 left-0 z-30 w-52 sm:w-64 aspect-video bg-slate-900 rounded-2xl overflow-hidden shadow-2xl border-2 border-deepsea-700/80 transition-shadow select-none group ${
-        isDragging ? 'cursor-grabbing shadow-sky-500/20 ring-2 ring-sky-400' : 'cursor-grab hover:border-sky-400/80'
+      className={`absolute top-0 left-0 z-30 w-32 sm:w-40 aspect-video bg-zinc-950 rounded-xl overflow-hidden shadow-2xl border transition-shadow select-none group ${
+        isDragging
+          ? 'cursor-grabbing border-sky-400 ring-2 ring-sky-400/60 shadow-black/80'
+          : 'cursor-grab border-white/25 hover:border-sky-400/80 shadow-black/70'
       }`}
       onMouseDown={handleMouseDown}
       onTouchStart={handleTouchStart}
+      onDoubleClick={() => {
+        if (onToggleFullScreen) onToggleFullScreen();
+      }}
     >
       {/* Draggable Top Bar Handle */}
-      <div className="absolute top-0 inset-x-0 h-8 bg-gradient-to-b from-black/80 to-transparent z-20 flex items-center justify-between px-2.5">
-        <div className="flex items-center space-x-1.5 pointer-events-none">
-          <GripHorizontal className="w-3.5 h-3.5 text-slate-400" />
-          <span className="text-[10px] uppercase font-bold text-sky-400 tracking-wider">
+      <div className="absolute top-0 inset-x-0 h-6 bg-gradient-to-b from-black/80 to-transparent z-20 flex items-center justify-between px-1.5">
+        <div className="flex items-center space-x-1 pointer-events-none">
+          <GripHorizontal className="w-3 h-3 text-slate-300" />
+          <span className="text-[9px] uppercase font-bold text-sky-300 tracking-wider">
             You
           </span>
         </div>
 
-        <div className="flex items-center space-x-1.5">
+        <div className="flex items-center space-x-1">
           {isMuted && (
-            <span className="bg-rose-500/90 text-white p-0.5 rounded" title="Muted">
+            <span className="bg-rose-600/90 text-white p-0.5 rounded" title="Muted">
               <MicOff className="w-2.5 h-2.5" />
             </span>
           )}
@@ -163,13 +191,14 @@ export default function MoveableUserVideo({
                 e.stopPropagation();
                 onToggleFullScreen();
               }}
-              className="p-1 rounded bg-slate-950/70 hover:bg-slate-800 text-slate-200 hover:text-white transition-colors cursor-pointer pointer-events-auto"
-              title={isFullScreen ? "Exit Full Screen" : "Expand to Full Screen"}
+              aria-label={isFullScreen ? 'Exit full screen You' : 'Full size You'}
+              className="p-0.5 rounded bg-black/65 hover:bg-zinc-800 text-slate-200 hover:text-white transition-colors cursor-pointer pointer-events-auto"
+              title={isFullScreen ? 'Back to Tiny Top Box' : 'Expand Your Video Full Size'}
             >
               {isFullScreen ? (
-                <Minimize2 className="w-3 h-3 text-sky-400" />
+                <Minimize2 className="w-2.5 h-2.5 text-sky-400" />
               ) : (
-                <Maximize2 className="w-3 h-3" />
+                <Maximize2 className="w-2.5 h-2.5" />
               )}
             </button>
           )}
@@ -183,32 +212,29 @@ export default function MoveableUserVideo({
         playsInline
         muted={true}
         className={`w-full h-full object-cover mirror-video transition-opacity duration-200 ${
-          hasActiveVideo ? 'opacity-100' : 'opacity-0 absolute'
+          hasActiveVideo ? 'opacity-100' : 'opacity-0 absolute pointer-events-none'
         }`}
       />
 
       {/* Camera Off Placeholder */}
       {!hasActiveVideo && (
-        <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center bg-slate-900">
-          <div className="w-10 h-10 rounded-full bg-deepsea-800 border border-deepsea-600 flex items-center justify-center text-white mb-1">
+        <div className="w-full h-full flex flex-col items-center justify-center p-1.5 text-center bg-zinc-950">
+          <div className="w-7 h-7 rounded-full bg-zinc-800 border border-zinc-700 flex items-center justify-center text-white mb-0.5">
             {isCameraOff ? (
-              <VideoOff className="w-4 h-4 text-rose-400" />
+              <VideoOff className="w-3.5 h-3.5 text-rose-400" />
             ) : (
-              <User className="w-5 h-5 text-slate-300" />
+              <User className="w-3.5 h-3.5 text-slate-300" />
             )}
           </div>
-          <span className="text-[11px] text-slate-300 font-medium truncate max-w-[120px]">
+          <span className="text-[9px] text-slate-300 font-medium truncate max-w-[100px]">
             {name || 'You'}
-          </span>
-          <span className="text-[9px] text-slate-400">
-            {isCameraOff ? 'Camera Off' : 'No Video'}
           </span>
         </div>
       )}
 
-      {/* Bottom Name Tag */}
-      <div className="absolute bottom-1.5 left-2 z-10 pointer-events-none">
-        <span className="bg-slate-950/80 backdrop-blur-xs text-white text-[10px] font-medium px-1.5 py-0.5 rounded">
+      {/* Subtle Bottom Name Tag */}
+      <div className="absolute bottom-1 left-1.5 z-10 pointer-events-none">
+        <span className="bg-black/70 text-white text-[9px] font-medium px-1.5 py-0.5 rounded truncate max-w-[110px] inline-block">
           {name || 'You'}
         </span>
       </div>

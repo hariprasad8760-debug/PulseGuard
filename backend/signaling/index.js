@@ -6,11 +6,10 @@ const { Server } = require('socket.io');
 const cors = require('cors');
 
 try {
-  require('dotenv').config();
-  require('dotenv').config({ path: path.join(__dirname, '../.env') });
+  require('dotenv').config({ path: path.join(__dirname, '.env') });
 } catch (_) {}
 
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.SIGNALING_PORT || process.env.PORT || 3001;
 const MAX_ROOM_PARTICIPANTS = 5;
 const AUTH_API_URL = (process.env.AUTH_API_URL || 'http://127.0.0.1:8000').trim().replace(/\/+$/, '');
 const ENABLE_FASTAPI_PROXY = String(process.env.ENABLE_FASTAPI_PROXY || '').toLowerCase() === 'true';
@@ -353,10 +352,13 @@ io.on('connection', (socket) => {
 
       const cleanName = (userName || authRes.user?.name || 'Host').trim();
       const maxLimit = Math.min(5, Math.max(1, parseInt(maxParticipants, 10) || 5));
+      const { roomMode: rawRoomMode, enabledAnalyses: rawEnabledAnalyses } = payload || {};
 
       const dbRes = await callBackendRoomApi('/api/rooms/create', authRes.token, 'POST', {
         user_name: cleanName,
-        max_participants: maxLimit
+        max_participants: maxLimit,
+        room_mode: rawRoomMode || 'interview',
+        enabled_analyses: Array.isArray(rawEnabledAnalyses) ? rawEnabledAnalyses : null
       });
       if (!dbRes.ok || !dbRes.data?.room_code) {
         if (typeof callback === 'function') {
@@ -371,6 +373,8 @@ io.on('connection', (socket) => {
       }
 
       const roomCode = dbRes.data.room_code;
+      const roomMode = dbRes.data.room_mode || 'interview';
+      const enabledAnalyses = Array.isArray(dbRes.data.enabled_analyses) ? dbRes.data.enabled_analyses : [];
       const newRoom = {
         code: roomCode,
         dbRoomId: dbRes.data.room_id,
@@ -381,6 +385,8 @@ io.on('connection', (socket) => {
         screenShares: new Map(),
         selectedScreenAnalysis: null,
         maxParticipants: maxLimit,
+        roomMode,
+        enabledAnalyses,
         createdAt: Date.now()
       };
 
@@ -389,7 +395,8 @@ io.on('connection', (socket) => {
         name: cleanName,
         email: authRes.user?.email,
         userId: authRes.user?.id,
-        isHost: true
+        isHost: true,
+        canViewSecurity: true
       };
 
       newRoom.participants.set(socket.id, hostUser);
@@ -404,8 +411,9 @@ io.on('connection', (socket) => {
       socket.data.dbRoomId = dbRes.data.room_id;
       socket.data.dbInterviewId = dbRes.data.interview_id;
       socket.data.isHost = true;
+      socket.data.canViewSecurity = true;
 
-      console.log(`[Room Created] Code: ${roomCode} (DB #${dbRes.data.room_id}) by Host: ${cleanName} (${socket.id}). Selected Capacity: ${maxLimit}`);
+      console.log(`[Room Created] Code: ${roomCode} (DB #${dbRes.data.room_id}) by Host: ${cleanName} (${socket.id}). Mode: ${roomMode}. Capacity: ${maxLimit}`);
 
       if (typeof callback === 'function') {
         callback({
@@ -415,6 +423,9 @@ io.on('connection', (socket) => {
           interviewId: dbRes.data.interview_id,
           userName: cleanName,
           isHost: true,
+          canViewSecurity: true,
+          roomMode,
+          enabledAnalyses,
           existingPeers: [],
           maxParticipants: maxLimit
         });
@@ -427,10 +438,88 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Validate room code before candidate starts pre-interview eye & voice verification (without prematurely joining WebRTC)
+  socket.on('validate-room', async (payload, callback) => {
+    try {
+      const { roomCode, token: payloadToken } = payload || {};
+      const authRes = await verifyAuthToken(payloadToken || socket.handshake?.auth?.token);
+      if (!authRes.ok) {
+        if (typeof callback === 'function') {
+          return callback({
+            success: false,
+            statusCode: authRes.statusCode,
+            error: authRes.error,
+            message: authRes.message
+          });
+        }
+        return;
+      }
+
+      const formattedCode = (roomCode || '').toUpperCase().trim();
+      const dbCheck = await callBackendRoomApi(
+        `/api/rooms/validate/${encodeURIComponent(formattedCode)}`,
+        authRes.token,
+        'GET',
+        null
+      );
+      if (!dbCheck.ok) {
+        const mappedError =
+          dbCheck.statusCode === 404
+            ? 'invalid_code'
+            : dbCheck.statusCode === 401
+            ? 'auth_required'
+            : (dbCheck.errorDetail || '').toLowerCase().includes('full')
+            ? 'room_full'
+            : 'invalid_code';
+        if (typeof callback === 'function') {
+          return callback({
+            success: false,
+            statusCode: dbCheck.statusCode,
+            error: mappedError,
+            message: dbCheck.errorDetail || 'Invalid Room Code'
+          });
+        }
+        return;
+      }
+
+      const liveRoom = rooms.get(formattedCode);
+      const maxLimit = liveRoom?.maxParticipants || dbCheck.data.max_participants || MAX_ROOM_PARTICIPANTS;
+      if (liveRoom && !liveRoom.participants.has(socket.id) && liveRoom.participants.size >= maxLimit) {
+        if (typeof callback === 'function') {
+          return callback({
+            success: false,
+            error: 'room_full',
+            message: `This room is already full (maximum ${maxLimit} participants).`
+          });
+        }
+        return;
+      }
+
+      if (typeof callback === 'function') {
+        return callback({
+          success: true,
+          roomId: dbCheck.data.room_id,
+          roomCode: formattedCode,
+          maxParticipants: maxLimit,
+          roomMode: liveRoom?.roomMode || dbCheck.data.room_mode || 'interview',
+          enabledAnalyses: Array.isArray(liveRoom?.enabledAnalyses)
+            ? liveRoom.enabledAnalyses
+            : (Array.isArray(dbCheck.data.enabled_analyses) ? dbCheck.data.enabled_analyses : []),
+          isHost: Boolean(dbCheck.data.is_host)
+        });
+      }
+    } catch (err) {
+      console.error('[Validate Room Error]', err);
+      if (typeof callback === 'function') {
+        callback({ success: false, error: 'server_error', message: 'Failed to validate room code.' });
+      }
+    }
+  });
+
   // Join room (Protected: requires valid non-expired auth token)
   socket.on('join-room', async (payload, callback) => {
     try {
-      const { roomCode, userName, token: payloadToken } = payload || {};
+      const { roomCode, userName, token: payloadToken, forceParticipant, isHost: payloadIsHost } = payload || {};
       const authRes = await verifyAuthToken(payloadToken || socket.handshake?.auth?.token);
       if (!authRes.ok) {
         if (typeof callback === 'function') {
@@ -453,7 +542,7 @@ io.on('connection', (socket) => {
       if (isAlreadyInRoom) {
         const existingPeers = Array.from(room.participants.values())
           .filter(p => p.socketId !== socket.id)
-          .map(p => ({ peerId: p.socketId, peerName: p.name, isHost: p.isHost }));
+          .map(p => ({ peerId: p.socketId, peerName: p.name, isHost: p.isHost, userId: p.userId || null }));
 
         return callback({
           success: true,
@@ -462,6 +551,8 @@ io.on('connection', (socket) => {
           interviewId: room.dbInterviewId || null,
           userName: cleanName,
           isHost: room.participants.get(socket.id).isHost,
+          roomMode: room.roomMode || 'interview',
+          enabledAnalyses: Array.isArray(room.enabledAnalyses) ? room.enabledAnalyses : [],
           existingPeers,
           maxParticipants: room.maxParticipants || MAX_ROOM_PARTICIPANTS
         });
@@ -492,17 +583,21 @@ io.on('connection', (socket) => {
         return;
       }
 
+      const isHostMember = (forceParticipant || payloadIsHost === false) ? false : Boolean(dbJoin.data.is_host);
+
       if (!room) {
         room = {
           code: formattedCode,
           dbRoomId: dbJoin.data.room_id,
           dbInterviewId: dbJoin.data.interview_id,
-          hostId: dbJoin.data.is_host ? socket.id : null,
+          hostId: isHostMember ? socket.id : null,
           participants: new Map(),
           riskStates: new Map(),
           screenShares: new Map(),
           selectedScreenAnalysis: null,
           maxParticipants: dbJoin.data.max_participants || MAX_ROOM_PARTICIPANTS,
+          roomMode: dbJoin.data.room_mode || 'interview',
+          enabledAnalyses: Array.isArray(dbJoin.data.enabled_analyses) ? dbJoin.data.enabled_analyses : [],
           createdAt: Date.now()
         };
         rooms.set(formattedCode, room);
@@ -523,19 +618,23 @@ io.on('connection', (socket) => {
 
       // Collect existing peers before adding this participant
       const existingPeers = Array.from(room.participants.values())
-        .map(p => ({ peerId: p.socketId, peerName: p.name, isHost: p.isHost }));
+        .map(p => ({ peerId: p.socketId, peerName: p.name, isHost: p.isHost, userId: p.userId || null }));
 
-      const isHostMember = Boolean(dbJoin.data.is_host);
       if (isHostMember && !room.hostId) {
         room.hostId = socket.id;
       }
+
+      const canViewSecurityMember = isHostMember
+        ? true
+        : (forceParticipant ? false : Boolean(dbJoin.data.can_view_security));
 
       const newParticipant = {
         socketId: socket.id,
         name: cleanName,
         email: authRes.user?.email,
         userId: authRes.user?.id,
-        isHost: isHostMember
+        isHost: isHostMember,
+        canViewSecurity: canViewSecurityMember
       };
 
       room.participants.set(socket.id, newParticipant);
@@ -548,6 +647,7 @@ io.on('connection', (socket) => {
       socket.data.dbRoomId = dbJoin.data.room_id;
       socket.data.dbInterviewId = dbJoin.data.interview_id || room.dbInterviewId;
       socket.data.isHost = isHostMember;
+      socket.data.canViewSecurity = canViewSecurityMember;
 
       console.log(`[Participant Joined] Code: ${formattedCode} - ${cleanName} (${socket.id}). Total: ${room.participants.size}/${maxLimit}`);
 
@@ -555,6 +655,7 @@ io.on('connection', (socket) => {
       socket.to(formattedCode).emit('user-joined', {
         peerId: socket.id,
         peerName: cleanName,
+        userId: authRes.user?.id || null,
         isHost: isHostMember,
         totalParticipants: room.participants.size
       });
@@ -567,6 +668,11 @@ io.on('connection', (socket) => {
           interviewId: dbJoin.data.interview_id || room.dbInterviewId || null,
           userName: cleanName,
           isHost: isHostMember,
+          canViewSecurity: canViewSecurityMember,
+          roomMode: room.roomMode || dbJoin.data.room_mode || 'interview',
+          enabledAnalyses: Array.isArray(room.enabledAnalyses)
+            ? room.enabledAnalyses
+            : (Array.isArray(dbJoin.data.enabled_analyses) ? dbJoin.data.enabled_analyses : []),
           existingPeers,
           maxParticipants: maxLimit
         });
@@ -628,34 +734,83 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Live Step 6 Risk Assessment broadcast & non-disruptive notifications (Candidate & Interviewer)
+  // Live Step 6 Risk Assessment broadcast — STRICTLY gated to Host & explicitly permitted participants
   socket.on('risk-assessment-update', ({ roomCode, assessment }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
     if (!code || !rooms.has(code) || !assessment) return;
+    if (!socket.data.isHost && !socket.data.canViewSecurity) return;
 
     const room = rooms.get(code);
+    const targetPeerKey = assessment.participant_id || socket.id;
     const entry = {
-      peerId: socket.id,
-      participantName: socket.data.userName || assessment.participant_name || 'Participant',
-      isHost: Boolean(socket.data.isHost),
+      peerId: assessment.peer_id || targetPeerKey,
+      participantName: assessment.participant_name || socket.data.userName || 'Participant',
+      isHost: Boolean(assessment.role === 'interviewer'),
       assessment,
       updatedAt: Date.now()
     };
     if (!room.riskStates) {
       room.riskStates = new Map();
     }
-    room.riskStates.set(socket.id, entry);
+    room.riskStates.set(entry.peerId, entry);
 
-    // Relay update to all other participants in room (e.g. Interviewer <-> Candidate)
-    socket.to(code).emit('risk-assessment-updated', entry);
+    // Relay security update ONLY to other authorized sockets (Host or explicitly granted canViewSecurity)
+    for (const p of room.participants.values()) {
+      if (p.socketId !== socket.id && (p.isHost || p.canViewSecurity)) {
+        io.to(p.socketId).emit('risk-assessment-updated', entry);
+      }
+    }
   });
 
   socket.on('request-risk-state', ({ roomCode }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
     if (!code || !rooms.has(code)) return;
+    if (!socket.data.isHost && !socket.data.canViewSecurity) {
+      socket.emit('room-risk-snapshot', []);
+      return;
+    }
     const room = rooms.get(code);
     if (!room.riskStates) return;
     socket.emit('room-risk-snapshot', Array.from(room.riskStates.values()));
+  });
+
+  // Host grants/revokes AI Security Dashboard permission (authoritatively synced with MySQL via FastAPI)
+  socket.on('security-permission-sync', async ({ roomCode, targetUserId, targetPeerId, canViewSecurity }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code) || !socket.data.isHost) return;
+    const room = rooms.get(code);
+
+    let verifiedGranted = Boolean(canViewSecurity);
+    if (socket.data.authToken && targetUserId) {
+      const dbList = await callBackendRoomApi(`/api/rooms/${encodeURIComponent(code)}/participants`, socket.data.authToken, 'GET', null);
+      if (!dbList.ok) return;
+      const matchRow = (dbList.data?.participants || []).find((p) => Number(p.user_id) === Number(targetUserId));
+      if (!matchRow) return;
+      verifiedGranted = Boolean(matchRow.can_view_security);
+    }
+
+    for (const p of room.participants.values()) {
+      const matchesPeer = targetPeerId && p.socketId === targetPeerId;
+      const matchesUser = targetUserId && p.userId && Number(p.userId) === Number(targetUserId) && !p.isHost;
+      if (matchesPeer || matchesUser) {
+        p.canViewSecurity = verifiedGranted;
+        const targetSock = io.sockets.sockets.get(p.socketId);
+        if (targetSock) {
+          targetSock.data.canViewSecurity = verifiedGranted;
+          targetSock.emit('security-permission-updated', {
+            roomCode: code,
+            canViewSecurity: verifiedGranted,
+            updatedBy: socket.data.userName || 'Host',
+            timestampMs: Date.now()
+          });
+          if (verifiedGranted && room.riskStates) {
+            targetSock.emit('room-risk-snapshot', Array.from(room.riskStates.values()));
+          } else {
+            targetSock.emit('room-risk-snapshot', []);
+          }
+        }
+      }
+    }
   });
 
   // Live Screen Sharing & Authoritative Screen Analysis Source Selection
@@ -761,17 +916,64 @@ io.on('connection', (socket) => {
       unexpectedChangeDetected: Boolean(unexpectedChangeDetected),
       updatedAt: Date.now()
     };
-    socket.to(code).emit('screen-analysis-status-updated', room.selectedScreenAnalysis);
+    const sanitizedForParticipant = {
+      ...room.selectedScreenAnalysis,
+      activityState: null,
+      visualContentProfile: null,
+      unexpectedChangeDetected: false
+    };
+    for (const p of room.participants.values()) {
+      if (p.socketId === socket.id) continue;
+      if (p.isHost || p.canViewSecurity) {
+        io.to(p.socketId).emit('screen-analysis-status-updated', room.selectedScreenAnalysis);
+      } else {
+        io.to(p.socketId).emit('screen-analysis-status-updated', sanitizedForParticipant);
+      }
+    }
   });
 
   socket.on('request-screen-state', ({ roomCode }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
     if (!code || !rooms.has(code)) return;
     const room = rooms.get(code);
+    const canView = Boolean(socket.data.isHost || socket.data.canViewSecurity);
+    const selectedPayload = room.selectedScreenAnalysis
+      ? (canView
+          ? room.selectedScreenAnalysis
+          : {
+              ...room.selectedScreenAnalysis,
+              activityState: null,
+              visualContentProfile: null,
+              unexpectedChangeDetected: false
+            })
+      : null;
     socket.emit('room-screen-snapshot', {
       screenShares: room.screenShares ? Array.from(room.screenShares.values()) : [],
-      selectedScreenAnalysis: room.selectedScreenAnalysis || null
+      selectedScreenAnalysis: selectedPayload
     });
+  });
+
+  // Synchronized Pre/In-Call Eye & Voice Verification Bottom Popup Alerts (Relevant Candidate <-> Host ONLY)
+  socket.on('verification-alert', ({ roomCode, alertType, severity, message, clear, participantName, directionKey, timestampMs }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code) || !alertType) return;
+    const room = rooms.get(code);
+    const alertPayload = {
+      roomCode: code,
+      senderId: socket.id,
+      participantName: participantName || socket.data.userName || 'Candidate',
+      alertType,
+      directionKey: directionKey || null,
+      severity: severity || 'warning',
+      message: message || '',
+      clear: Boolean(clear),
+      timestampMs: timestampMs || Date.now()
+    };
+    for (const p of room.participants.values()) {
+      if (p.socketId === socket.id || p.isHost) {
+        io.to(p.socketId).emit('verification-alert', alertPayload);
+      }
+    }
   });
 
   // Explicit Leave Room
@@ -851,6 +1053,14 @@ function handleUserLeave(socket) {
       room_code: roomCode,
       end_room: shouldEndInDb
     }).catch(() => {});
+
+    // Clear temporary eye calibration and voice baseline templates when call ends or participant leaves
+    const resetBody = {
+      session_id: roomCode,
+      participant_id: shouldEndInDb ? null : (socket.data.userName || 'local')
+    };
+    callBackendRoomApi('/api/calibration/eye/reset', socket.data.authToken, 'POST', resetBody).catch(() => {});
+    callBackendRoomApi('/api/voice/reset', socket.data.authToken, 'POST', resetBody).catch(() => {});
   }
 
   socket.leave(roomCode);

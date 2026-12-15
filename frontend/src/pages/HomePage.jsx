@@ -6,6 +6,7 @@ import {
   Mic, Layers, History
 } from 'lucide-react';
 import { getSocket } from '../services/socket';
+import { INTERVIEW_ANALYSIS_OPTIONS, ALL_ANALYSIS_KEYS } from '../services/api';
 import LoginRequiredModal from '../components/LoginRequiredModal';
 import InterviewHistoryDashboard from '../components/InterviewHistoryDashboard';
 
@@ -14,10 +15,27 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
   const [step, setStep] = useState(1);
   const [userName, setUserName] = useState(defaultUserName);
   const [maxParticipants, setMaxParticipants] = useState(5);
+  const [roomMode, setRoomMode] = useState('interview'); // 'normal' | 'interview'
+  const [selectedAnalyses, setSelectedAnalyses] = useState([...ALL_ANALYSIS_KEYS]);
   const [generatedCode, setGeneratedCode] = useState('');
+  const [createdConfig, setCreatedConfig] = useState({ roomMode: 'interview', enabledAnalyses: [...ALL_ANALYSIS_KEYS] });
   const [isCopied, setIsCopied] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const allSelected = selectedAnalyses.length === ALL_ANALYSIS_KEYS.length;
+
+  const handleToggleSelectAll = () => {
+    setError('');
+    setSelectedAnalyses(allSelected ? [] : [...ALL_ANALYSIS_KEYS]);
+  };
+
+  const handleToggleAnalysis = (key) => {
+    setError('');
+    setSelectedAnalyses((prev) =>
+      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]
+    );
+  };
 
   const handleContinue = (e) => {
     e?.preventDefault();
@@ -27,22 +45,35 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
     }
     const name = userName.trim();
     if (!name) { setError('Please enter your name to continue.'); return; }
+    if (roomMode === 'interview' && selectedAnalyses.length === 0) {
+      setError('Please select at least one analysis option, or switch to Normal Mode.');
+      return;
+    }
     setError('');
     setIsLoading(true);
+    const analysesToSend = roomMode === 'normal' ? [] : selectedAnalyses;
     const socket = getSocket();
-    socket.emit('create-room', { userName: name, maxParticipants, token: authToken }, (res) => {
-      setIsLoading(false);
-      if (res?.success) {
-        setGeneratedCode(res.roomCode);
-        setStep(2);
-        if (onRoomActivity) onRoomActivity();
-      } else if (res?.error === 'auth_required' || res?.error === 'session_expired') {
-        setError(res?.message || 'Authentication required.');
-        onAuthRejected && onAuthRejected('create', res.error === 'session_expired');
-      } else {
-        setError(res?.message || 'Failed to create room. Please check server connection.');
+    socket.emit(
+      'create-room',
+      { userName: name, maxParticipants, roomMode, enabledAnalyses: analysesToSend, token: authToken },
+      (res) => {
+        setIsLoading(false);
+        if (res?.success) {
+          setGeneratedCode(res.roomCode);
+          setCreatedConfig({
+            roomMode: res.roomMode || roomMode,
+            enabledAnalyses: Array.isArray(res.enabledAnalyses) ? res.enabledAnalyses : analysesToSend
+          });
+          setStep(2);
+          if (onRoomActivity) onRoomActivity();
+        } else if (res?.error === 'auth_required' || res?.error === 'session_expired') {
+          setError(res?.message || 'Authentication required.');
+          onAuthRejected && onAuthRejected('create', res.error === 'session_expired');
+        } else {
+          setError(res?.message || 'Failed to create room. Please check server connection.');
+        }
       }
-    });
+    );
   };
 
   const handleCopy = async () => {
@@ -50,7 +81,12 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
     catch (_) {}
   };
 
-  const reset = () => { setStep(1); setUserName(''); setGeneratedCode(''); setError(''); };
+  const reset = () => {
+    setStep(1);
+    setUserName(defaultUserName);
+    setGeneratedCode('');
+    setError('');
+  };
 
   return (
     <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-card p-6 sm:p-8 flex flex-col h-full transition-colors duration-200">
@@ -116,6 +152,110 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
               </p>
             </div>
 
+            {/* Host Room Mode Selection: Normal Mode vs Interview Mode */}
+            <div className="space-y-2.5 pt-1">
+              <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300">
+                Session Mode
+              </label>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  data-testid="room-mode-normal"
+                  onClick={() => {
+                    setRoomMode('normal');
+                    setError('');
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    roomMode === 'normal'
+                      ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/60 ring-2 ring-sky-500/20'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/70 hover:border-slate-300 dark:hover:border-slate-600'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className={`text-xs font-bold ${roomMode === 'normal' ? 'text-deepsea-900 dark:text-sky-300' : 'text-slate-700 dark:text-slate-200'}`}>
+                      Normal Mode
+                    </span>
+                    <Video className={`w-3.5 h-3.5 ${roomMode === 'normal' ? 'text-sky-600 dark:text-sky-400' : 'text-slate-400'}`} />
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                    Real-time video call only (no AI)
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="room-mode-interview"
+                  onClick={() => {
+                    setRoomMode('interview');
+                    setError('');
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    roomMode === 'interview'
+                      ? 'border-sky-500 bg-sky-50 dark:bg-sky-950/60 ring-2 ring-sky-500/20'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/70 hover:border-slate-300 dark:hover:border-slate-600'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className={`text-xs font-bold ${roomMode === 'interview' ? 'text-deepsea-900 dark:text-sky-300' : 'text-slate-700 dark:text-slate-200'}`}>
+                      Interview Mode
+                    </span>
+                    <ShieldCheck className={`w-3.5 h-3.5 ${roomMode === 'interview' ? 'text-sky-600 dark:text-sky-400' : 'text-slate-400'}`} />
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                    Custom AI security &amp; checks
+                  </p>
+                </button>
+              </div>
+
+              {/* Analysis Checkboxes (shown in Interview Mode) */}
+              {roomMode === 'interview' && (
+                <div
+                  className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5"
+                  data-testid="interview-analysis-options"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-200/80 dark:border-slate-700 pb-2">
+                    <span className="text-xs font-bold text-deepsea-900 dark:text-white uppercase tracking-wider">
+                      Select AI Analyses ({selectedAnalyses.length}/{ALL_ANALYSIS_KEYS.length})
+                    </span>
+                    <label className="inline-flex items-center space-x-1.5 text-xs font-bold text-deepsea-800 dark:text-sky-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={allSelected}
+                        onChange={handleToggleSelectAll}
+                        className="w-3.5 h-3.5 rounded accent-deepsea-800 dark:accent-sky-400 cursor-pointer"
+                        aria-label="Select all AI analyses"
+                      />
+                      <span>Select All</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {INTERVIEW_ANALYSIS_OPTIONS.map((opt) => {
+                      const isChecked = selectedAnalyses.includes(opt.key);
+                      return (
+                        <label
+                          key={opt.key}
+                          className={`flex items-center space-x-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                            isChecked
+                              ? 'bg-white dark:bg-slate-900 border-sky-300 dark:border-sky-600 text-slate-800 dark:text-white font-semibold'
+                              : 'bg-transparent border-slate-200/70 dark:border-slate-700/70 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => handleToggleAnalysis(opt.key)}
+                            className="w-3.5 h-3.5 rounded accent-deepsea-800 dark:accent-sky-400 shrink-0 cursor-pointer"
+                          />
+                          <span className="truncate">{opt.shortLabel}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {error && <p className="mt-1.5 text-xs text-rose-600 dark:text-rose-400 font-medium">{error}</p>}
           </div>
 
@@ -141,7 +281,11 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
           </div>
           <div className="bg-sky-50 dark:bg-sky-950/50 border border-sky-100 dark:border-sky-900/60 rounded-xl p-3 text-xs text-sky-800 dark:text-sky-300 flex items-start space-x-2">
             <Sparkles className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
-            <span>Share this code with participants to start a secure session.</span>
+            <span>
+              {createdConfig.roomMode === 'normal'
+                ? 'Normal Mode enabled: real-time video communication only (no AI analysis).'
+                : `Interview Mode (${createdConfig.enabledAnalyses.length} selected AI analyses active).`}
+            </span>
           </div>
           <div className="flex space-x-2 mt-auto">
             <button onClick={reset} className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer">Back</button>
@@ -151,7 +295,14 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
                   onAuthRejected && onAuthRejected('create');
                   return;
                 }
-                onRoomCreated({ roomCode: generatedCode, userName: userName.trim(), isHost: true, maxParticipants });
+                onRoomCreated({
+                  roomCode: generatedCode,
+                  userName: userName.trim(),
+                  isHost: true,
+                  maxParticipants,
+                  roomMode: createdConfig.roomMode,
+                  enabledAnalyses: createdConfig.enabledAnalyses
+                });
               }}
               className="flex-1 py-2.5 rounded-xl bg-deepsea-800 dark:bg-deepsea-700 hover:bg-deepsea-900 dark:hover:bg-deepsea-600 text-white text-sm font-semibold flex items-center justify-center space-x-2 shadow-md transition-all cursor-pointer"
             >
@@ -184,15 +335,17 @@ function JoinRoomCard({ onRoomJoined, authToken = '', defaultUserName = '', onAu
     setError('');
     setIsLoading(true);
     const socket = getSocket();
-    socket.emit('join-room', { roomCode: code, userName: name, token: authToken }, (res) => {
+    socket.emit('validate-room', { roomCode: code, userName: name, token: authToken }, (res) => {
       setIsLoading(false);
       if (res?.success) { 
         onRoomJoined({ 
           roomCode: code, 
           userName: name, 
           isHost: false, 
-          peer: res.peer,
-          maxParticipants: res.maxParticipants || 5
+          forceParticipant: true,
+          maxParticipants: res.maxParticipants || 5,
+          roomMode: res.roomMode || 'interview',
+          enabledAnalyses: Array.isArray(res.enabledAnalyses) ? res.enabledAnalyses : ALL_ANALYSIS_KEYS
         }); 
       } else if (res?.error === 'auth_required' || res?.error === 'session_expired') {
         setError(res?.message || 'Authentication required.');

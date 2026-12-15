@@ -21,18 +21,28 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 MODEL_PATH = os.path.join(BASE_DIR, "models", "face_landmarker.task")
 
 
+EYE_SUBSET_INDICES = (
+    33, 133, 159, 145, 158, 153,
+    362, 263, 386, 374, 385, 380,
+    468, 469, 470, 471, 472,
+    473, 474, 475, 476, 477,
+    1, 10, 152, 234, 454,
+)
+
+
 class FaceDetectionService:
     """Production face detection and landmark tracking service."""
 
     def __init__(self, model_path: Optional[str] = None):
         self.model_path = model_path or MODEL_PATH
         self.detector: Optional[vision.FaceLandmarker] = None
+        self.fast_eye_detector: Optional[vision.FaceLandmarker] = None
         self.is_initialized: bool = False
         self.status: str = "initializing"
 
     def initialize(self) -> bool:
-        """Initializes the MediaPipe FaceLandmarker model if not already loaded."""
-        if self.is_initialized and self.detector is not None:
+        """Initializes the MediaPipe FaceLandmarker models (multi-face & fast single-face eye) once."""
+        if self.is_initialized and self.detector is not None and self.fast_eye_detector is not None:
             return True
 
         if not os.path.exists(self.model_path):
@@ -52,6 +62,20 @@ class FaceDetectionService:
                 min_tracking_confidence=0.5
             )
             self.detector = vision.FaceLandmarker.create_from_options(options)
+
+            # Lightweight single-face detector dedicated to low-latency eye calibration & monitoring
+            fast_base = python.BaseOptions(model_asset_path=self.model_path)
+            fast_options = vision.FaceLandmarkerOptions(
+                base_options=fast_base,
+                output_face_blendshapes=False,
+                output_facial_transformation_matrixes=False,
+                num_faces=1,
+                min_face_detection_confidence=0.45,
+                min_face_presence_confidence=0.45,
+                min_tracking_confidence=0.5
+            )
+            self.fast_eye_detector = vision.FaceLandmarker.create_from_options(fast_options)
+
             self.is_initialized = True
             self.status = "active"
             logger.info("MediaPipe FaceLandmarker initialized successfully from %s", self.model_path)
@@ -229,6 +253,144 @@ class FaceDetectionService:
             logger.warning("Failed to decode image bytes: %s", exc)
             return None
 
+    def detect_eye_region_fast(self, image_np: np.ndarray, is_bgr: bool = True) -> Dict[str, Any]:
+        """Fast single-face eye landmark extraction with adaptive low-light/contrast normalization."""
+        if not self.is_initialized:
+            if not self.initialize():
+                return {"face_detected": False, "eye_landmarks": None, "poor_lighting": False, "poor_quality": True}
+
+        if image_np is None or not isinstance(image_np, np.ndarray) or image_np.size == 0 or len(image_np.shape) < 2:
+            return {"face_detected": False, "eye_landmarks": None, "poor_lighting": False, "poor_quality": True}
+
+        h, w = image_np.shape[:2]
+        if h < 16 or w < 16:
+            return {"face_detected": False, "eye_landmarks": None, "poor_lighting": False, "poor_quality": True}
+
+        # Downscale oversized frames to <=256px width for fast inference without losing iris fidelity
+        work = image_np
+        if w > 256:
+            new_h = max(16, int(round(h * (256.0 / w))))
+            work = cv2.resize(image_np, (256, new_h), interpolation=cv2.INTER_AREA)
+
+        if len(work.shape) == 2:
+            bgr = cv2.cvtColor(work, cv2.COLOR_GRAY2BGR)
+        elif work.shape[2] == 4:
+            bgr = cv2.cvtColor(work, cv2.COLOR_BGRA2BGR)
+        elif is_bgr:
+            bgr = work
+        else:
+            bgr = cv2.cvtColor(work, cv2.COLOR_RGB2BGR)
+
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        gh, gw = gray.shape[:2]
+        roi_y1, roi_y2 = int(gh * 0.12), max(int(gh * 0.78), min(gh, int(gh * 0.12) + 8))
+        roi_x1, roi_x2 = int(gw * 0.12), max(int(gw * 0.88), min(gw, int(gw * 0.12) + 8))
+        eye_band = gray[roi_y1:roi_y2, roi_x1:roi_x2]
+        if eye_band.size == 0:
+            eye_band = gray
+        mean_luma = float(np.mean(eye_band))
+        std_luma = float(np.std(eye_band))
+        lap_var = float(cv2.Laplacian(eye_band, cv2.CV_64F).var())
+
+        poor_lighting = mean_luma < 32.0 or mean_luma > 238.0
+        too_dark_or_flat = mean_luma < 12.0 and std_luma < 4.0
+        excessive_blur = lap_var < 6.0 and std_luma < 10.0
+
+        # Apply luminance CLAHE ONLY under difficult lighting (dim, backlit, harsh contrast)
+        if not too_dark_or_flat and (mean_luma < 72.0 or mean_luma > 195.0 or std_luma < 28.0):
+            ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+            y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
+            clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+            y_norm = clahe.apply(y_ch)
+            bgr_enh = cv2.cvtColor(cv2.merge((y_norm, cr_ch, cb_ch)), cv2.COLOR_YCrCb2BGR)
+            rgb_frame = cv2.cvtColor(bgr_enh, cv2.COLOR_BGR2RGB)
+        else:
+            rgb_frame = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+        detector = self.fast_eye_detector or self.detector
+        if detector is None:
+            return {"face_detected": False, "eye_landmarks": None, "poor_lighting": poor_lighting, "poor_quality": True}
+
+        try:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            result = detector.detect(mp_image)
+        except Exception as exc:
+            logger.warning("Fast eye landmark detection error: %s", exc)
+            return {"face_detected": False, "eye_landmarks": None, "poor_lighting": poor_lighting, "poor_quality": True}
+
+        if not result.face_landmarks:
+            return {
+                "face_detected": False,
+                "eye_landmarks": None,
+                "eye_region_box": None,
+                "poor_lighting": poor_lighting,
+                "poor_quality": too_dark_or_flat or excessive_blur,
+                "mean_luma": round(mean_luma, 1),
+            }
+
+        lms = result.face_landmarks[0]
+        n_lms = len(lms)
+        eye_subset: Dict[str, Dict[str, float]] = {}
+        for idx in EYE_SUBSET_INDICES:
+            if idx < n_lms:
+                pt = lms[idx]
+                eye_subset[str(idx)] = {
+                    "x": round(float(pt.x), 5),
+                    "y": round(float(pt.y), 5),
+                    "z": round(float(pt.z), 5),
+                }
+
+        def _box_for(indices: tuple, pad_x_scale: float, pad_y_scale: float, min_w: float, min_h: float) -> Optional[Dict[str, float]]:
+            pts = [eye_subset[str(i)] for i in indices if str(i) in eye_subset]
+            if len(pts) < 4:
+                return None
+            min_x = min(p["x"] for p in pts)
+            max_x = max(p["x"] for p in pts)
+            min_y = min(p["y"] for p in pts)
+            max_y = max(p["y"] for p in pts)
+            span_w = max(0.01, max_x - min_x)
+            span_h = max(0.01, max_y - min_y)
+            px = max(0.015, span_w * pad_x_scale)
+            py = max(0.020, span_h * pad_y_scale)
+            x1 = max(0.0, min_x - px)
+            x2 = min(1.0, max_x + px)
+            y1 = max(0.0, min_y - py)
+            y2 = min(1.0, max_y + py)
+            bw = max(min_w, x2 - x1)
+            bh = max(min_h, y2 - y1)
+            cx = 0.5 * (x1 + x2)
+            cy = 0.5 * (y1 + y2)
+            rx = max(0.0, min(1.0 - bw, cx - 0.5 * bw))
+            ry = max(0.0, min(1.0 - bh, cy - 0.5 * bh))
+            return {
+                "x": round(rx, 5),
+                "y": round(ry, 5),
+                "width": round(min(1.0 - rx, bw), 5),
+                "height": round(min(1.0 - ry, bh), 5),
+            }
+
+        eye_region_indices = (
+            33, 133, 159, 145, 158, 153,
+            362, 263, 386, 374, 385, 380,
+            468, 469, 470, 471, 472,
+            473, 474, 475, 476, 477,
+        )
+        eye_region_box = _box_for(eye_region_indices, pad_x_scale=0.22, pad_y_scale=1.15, min_w=0.24, min_h=0.10)
+        right_eye_box = _box_for((33, 133, 159, 145, 158, 153, 468), pad_x_scale=0.35, pad_y_scale=0.95, min_w=0.06, min_h=0.04)
+        left_eye_box = _box_for((362, 263, 386, 374, 385, 380, 473), pad_x_scale=0.35, pad_y_scale=0.95, min_w=0.06, min_h=0.04)
+
+        return {
+            "face_detected": True,
+            "eye_landmarks": eye_subset,
+            "eye_region_box": eye_region_box,
+            "right_eye_box": right_eye_box,
+            "left_eye_box": left_eye_box,
+            "poor_lighting": poor_lighting,
+            "poor_quality": too_dark_or_flat or excessive_blur,
+            "mean_luma": round(mean_luma, 1),
+            "sharpness": round(lap_var, 1),
+        }
+
     def close(self):
         """Releases detector resources."""
         if self.detector:
@@ -237,9 +399,15 @@ class FaceDetectionService:
             except Exception:
                 pass
             self.detector = None
-            self.is_initialized = False
-            self.status = "closed"
-            logger.info("MediaPipe FaceLandmarker resources released.")
+        if self.fast_eye_detector:
+            try:
+                self.fast_eye_detector.close()
+            except Exception:
+                pass
+            self.fast_eye_detector = None
+        self.is_initialized = False
+        self.status = "closed"
+        logger.info("MediaPipe FaceLandmarker resources released.")
 
 
 face_service = FaceDetectionService()

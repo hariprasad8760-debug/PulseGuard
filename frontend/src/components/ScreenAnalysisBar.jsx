@@ -76,6 +76,7 @@ export function resolveScreenStatusIndicators({
  */
 export default function ScreenAnalysisBar({
   isHost = false,
+  hasSecurityAccess = true,
   availableSources = [],
   selectedSourceId = null,
   selectedScreenMeta = null,
@@ -262,7 +263,7 @@ export default function ScreenAnalysisBar({
           </span>
         )}
 
-        {effectiveSelected && analysisResult?.status === 'success' && analysisResult.activity_state && (
+        {hasSecurityAccess && effectiveSelected && analysisResult?.status === 'success' && analysisResult.activity_state && (
           <span
             className={`hidden md:inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-medium truncate max-w-[260px] ${
               analysisResult.unexpected_change_detected

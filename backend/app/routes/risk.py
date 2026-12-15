@@ -2,8 +2,13 @@
 import asyncio
 import time
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session
 
+from app.core.database import get_db
+from app.core.permissions import verify_room_security_access
+from app.db.models import User
+from app.routes.auth import get_current_user
 from app.schemas.risk import (
     AnalysisSummaryModel,
     RiskAssessRequest,
@@ -26,13 +31,19 @@ router = APIRouter(prefix="/risk", tags=["Unified AI Risk Assessment"])
         "explainable screening categories without fabricating missing results."
     ),
 )
-async def assess_risk(payload: RiskAssessRequest) -> RiskAssessResponse:
+async def assess_risk(
+    payload: RiskAssessRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RiskAssessResponse:
     """Computes or updates session risk assessment across all available AI modules."""
     if not payload.session_id or not payload.session_id.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="session_id cannot be empty.",
         )
+
+    verify_room_security_access(db, current_user, payload.session_id)
 
     result = await asyncio.to_thread(
         risk_assessment_service.assess,
@@ -51,7 +62,10 @@ async def assess_risk(payload: RiskAssessRequest) -> RiskAssessResponse:
 async def get_latest_risk(
     session_id: str,
     participant_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> RiskAssessResponse:
+    verify_room_security_access(db, current_user, session_id)
     latest = risk_assessment_service.get_latest_assessment(
         session_id=session_id,
         participant_id=participant_id,
@@ -94,7 +108,12 @@ async def get_latest_risk(
     summary="Reset Session Risk State & Event History",
     description="Clears cached risk status and event history when starting a new interview or closing a call.",
 )
-async def reset_risk_session(payload: RiskResetRequest):
+async def reset_risk_session(
+    payload: RiskResetRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    verify_room_security_access(db, current_user, payload.session_id)
     cleared = risk_assessment_service.reset_session(
         session_id=payload.session_id,
         participant_id=payload.participant_id,
