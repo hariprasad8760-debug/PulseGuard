@@ -1,7 +1,7 @@
 import React from 'react';
 import { Shield, Lock, Eye, Cpu } from 'lucide-react';
 
-export default function Footer({ onNavigate }) {
+export default function Footer({ currentUser = null, onNavigate }) {
   return (
     <footer className="bg-slate-900 dark:bg-slate-950 text-slate-400 mt-auto border-t border-slate-800 dark:border-slate-900 transition-colors duration-200">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
@@ -37,10 +37,10 @@ export default function Footer({ onNavigate }) {
               </li>
               <li>
                 <button 
-                  onClick={() => onNavigate && onNavigate('login')} 
+                  onClick={() => onNavigate && onNavigate(currentUser ? 'dashboard' : 'login')} 
                   className="text-sky-400 hover:text-sky-300 transition-colors cursor-pointer text-left font-medium"
                 >
-                  Sign In / Register
+                  {currentUser ? 'Security Dashboard' : 'Sign In / Register'}
                 </button>
               </li>
               <li className="flex items-center space-x-1.5">
@@ -52,7 +52,7 @@ export default function Footer({ onNavigate }) {
                 <span className="text-[10px] bg-emerald-950/90 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-800/60 font-medium">Active</span>
               </li>
               <li className="flex items-center space-x-1.5">
-                <span>Eye Gaze &amp; Temporal Review</span>
+                <span>Temporal &amp; Head Review</span>
                 <span className="text-[10px] bg-emerald-950/90 text-emerald-400 px-1.5 py-0.5 rounded border border-emerald-800/60 font-medium">Active</span>
               </li>
             </ul>

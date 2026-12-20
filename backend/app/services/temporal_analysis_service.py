@@ -325,7 +325,6 @@ class TemporalAnalysisService:
         latest_rppg: Optional[Dict[str, Any]] = None,
         latest_deepfake: Optional[Dict[str, Any]] = None,
         latest_lip: Optional[Dict[str, Any]] = None,
-        latest_gaze: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Evaluate temporal consistency and facial behaviour over consecutive observations."""
         t_start = time.perf_counter()
@@ -359,7 +358,6 @@ class TemporalAnalysisService:
             rppg_snaps=rppg_snaps,
             df_snaps=df_snaps,
             latest_lip=latest_lip,
-            latest_gaze=latest_gaze,
             latest_ts=window[-1]["timestamp_ms"] if window else 0.0,
         )
 
@@ -400,7 +398,6 @@ class TemporalAnalysisService:
                     "landmark_jitter_iod": None,
                     "lip_consistency": "Insufficient Data",
                     "audio_video_sync": "Insufficient Data",
-                    "gaze_pattern": "Insufficient Data",
                 },
                 "model_availability": model_avail,
                 "detected_inconsistencies": [],
@@ -442,11 +439,10 @@ class TemporalAnalysisService:
             rppg_snaps, df_snaps, face_frames, inconsistencies, warnings, ts_observations
         )
 
-        # 5. Lip movement consistency, audio-video sync, and eye gaze patterns
-        self._evaluate_lip_and_gaze_consistency(
+        # 5. Lip movement consistency and audio-video sync
+        self._evaluate_lip_consistency(
             behaviour=behaviour,
             latest_lip=latest_lip,
-            latest_gaze=latest_gaze,
             inconsistencies=inconsistencies,
             warnings=warnings,
             ts_observations=ts_observations,
@@ -700,7 +696,6 @@ class TemporalAnalysisService:
             "landmark_jitter_iod": median_jitter,
             "lip_consistency": "Normal" if expression_variation or mar_range >= 0.01 else "Insufficient Data",
             "audio_video_sync": "Insufficient Data",
-            "gaze_pattern": "Insufficient Data",
         }
 
     def _evaluate_photometric_consistency(
@@ -798,7 +793,6 @@ class TemporalAnalysisService:
         rppg_snaps: List[Tuple[float, Dict[str, Any]]],
         df_snaps: List[Tuple[float, Dict[str, Any]]],
         latest_lip: Optional[Dict[str, Any]] = None,
-        latest_gaze: Optional[Dict[str, Any]] = None,
         latest_ts: float = 0.0,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         face_status = "Available" if face_frames_count > 0 else "Unavailable"
@@ -832,40 +826,30 @@ class TemporalAnalysisService:
             elif latest_lip.get("status") == "insufficient_data":
                 lip_status = "Insufficient Data"
 
-        gaze_status = "Unavailable"
-        if isinstance(latest_gaze, dict):
-            if latest_gaze.get("status") == "success":
-                gaze_status = "Available"
-            elif latest_gaze.get("status") == "insufficient_data":
-                gaze_status = "Insufficient Data"
-
         avail = {
             "face_tracking": face_status,
             "rppg": rppg_status,
             "deepfake_cnn": df_status,
             "lip_analysis": lip_status,
-            "eye_gaze": gaze_status,
-            "aligned_window_ms": MODEL_ALIGN_WINDOW_MS if (rppg_snaps or df_snaps or latest_lip or latest_gaze) else 0.0,
+            "aligned_window_ms": MODEL_ALIGN_WINDOW_MS if (rppg_snaps or df_snaps or latest_lip) else 0.0,
         }
         preserved = {
             "rppg": latest_rppg_out,
             "deepfake_cnn": latest_df_out,
             "lip_analysis": latest_lip,
-            "eye_gaze": latest_gaze,
             "reference_timestamp_ms": latest_ts,
         }
         return avail, preserved
 
     @staticmethod
-    def _evaluate_lip_and_gaze_consistency(
+    def _evaluate_lip_consistency(
         behaviour: Dict[str, Any],
         latest_lip: Optional[Dict[str, Any]],
-        latest_gaze: Optional[Dict[str, Any]],
         inconsistencies: List[str],
         warnings: List[str],
         ts_observations: List[Dict[str, Any]],
     ) -> None:
-        """Merge latest lip movement, audio-video sync, and eye gaze indicators safely."""
+        """Merge latest lip movement and audio-video sync indicators safely."""
         if isinstance(latest_lip, dict) and latest_lip.get("status") == "success":
             lip_stat = latest_lip.get("lip_tracking_status", "Normal")
             av_stat = latest_lip.get("audio_video_sync_status", "Insufficient Data")
@@ -886,30 +870,6 @@ class TemporalAnalysisService:
         elif isinstance(latest_lip, dict) and latest_lip.get("status") == "insufficient_data":
             behaviour["lip_consistency"] = "Insufficient Data"
             behaviour["audio_video_sync"] = "Insufficient Data"
-
-        if isinstance(latest_gaze, dict) and latest_gaze.get("status") == "success":
-            gaze_stat = latest_gaze.get("gaze_tracking_status", "Normal")
-            direction = latest_gaze.get("current_gaze_direction", "Unknown")
-            away_ms = float(latest_gaze.get("look_away_duration_ms") or 0.0)
-            behaviour["gaze_pattern"] = f"{gaze_stat} ({direction})"
-            if gaze_stat == "Possible Inconsistency":
-                msg = "Persistent left/right eye iris divergence inconsistency detected."
-                inconsistencies.append(msg)
-                ts_observations.append({
-                    "timestamp_ms": float(latest_gaze.get("timestamp_ms") or time.time() * 1000.0),
-                    "category": "eye_gaze",
-                    "severity": "inconsistency",
-                    "detail": msg,
-                })
-            elif away_ms >= 3000.0:
-                ts_observations.append({
-                    "timestamp_ms": float(latest_gaze.get("timestamp_ms") or time.time() * 1000.0),
-                    "category": "eye_gaze",
-                    "severity": "info",
-                    "detail": f"Participant looked away from screen/camera for {away_ms / 1000.0:.1f}s (not classified as fraud).",
-                })
-        elif isinstance(latest_gaze, dict) and latest_gaze.get("status") == "insufficient_data":
-            behaviour["gaze_pattern"] = "Insufficient Data"
 
     def _evaluate_model_prediction_stability(
         self,

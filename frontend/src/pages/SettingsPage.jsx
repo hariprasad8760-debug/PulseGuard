@@ -15,13 +15,20 @@ import {
   Sliders,
   Server
 } from 'lucide-react';
-import { checkBackendHealth } from '../services/api';
+import { checkBackendHealth, getCurrentUser } from '../services/api';
 
-export default function SettingsPage({ theme = 'light', onToggleTheme }) {
+export default function SettingsPage({ currentUser = null, theme = 'light', onToggleTheme }) {
+  const activeUser = currentUser || getCurrentUser();
   // Profile state
-  const [profileName, setProfileName] = useState(() => localStorage.getItem('pg_user_name') || 'Guest User');
-  const [roleTitle, setRoleTitle] = useState(() => localStorage.getItem('pg_user_role') || 'Candidate / Participant');
+  const [profileName, setProfileName] = useState(() => activeUser?.name || localStorage.getItem('pg_user_name') || 'Guest User');
+  const [roleTitle, setRoleTitle] = useState(() => activeUser?.role || localStorage.getItem('pg_user_role') || 'Candidate / Participant');
   const [savedSuccess, setSavedSuccess] = useState(false);
+
+  useEffect(() => {
+    const resolved = currentUser || getCurrentUser();
+    setProfileName(resolved?.name || localStorage.getItem('pg_user_name') || 'Guest User');
+    setRoleTitle(resolved?.role || localStorage.getItem('pg_user_role') || 'Candidate / Participant');
+  }, [currentUser]);
 
   // Hardware devices
   const [devices, setDevices] = useState({ video: [], audioIn: [], audioOut: [] });
@@ -104,8 +111,9 @@ export default function SettingsPage({ theme = 'light', onToggleTheme }) {
 
   const handleSaveProfile = (e) => {
     e.preventDefault();
-    localStorage.setItem('pg_user_name', profileName);
-    localStorage.setItem('pg_user_role', roleTitle);
+    const targetStorage = activeUser?.rememberMe === false ? sessionStorage : localStorage;
+    targetStorage.setItem('pg_user_name', profileName);
+    targetStorage.setItem('pg_user_role', roleTitle);
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 2500);
   };
@@ -311,7 +319,7 @@ export default function SettingsPage({ theme = 'light', onToggleTheme }) {
               <div>
                 <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">Consent for AI Security Analysis (Live Modules)</p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Allow active analysis of facial cues, deepfake indicators, lip-audio synchronization, eye gaze direction, and temporal frames during calls. No raw frames or audio recordings are stored.
+                  Allow active analysis of facial cues, deepfake indicators, lip-audio synchronization, and temporal frames during calls. No raw frames or audio recordings are stored.
                 </p>
               </div>
             </label>

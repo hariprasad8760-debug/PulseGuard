@@ -311,9 +311,15 @@ app.post('/api/room/join', requireAuthenticatedRest, async (req, res) => {
     user_name: cleanName
   });
   if (!dbRes.ok) {
+    const mappedErr =
+      dbRes.statusCode === 403
+        ? 'user_blocked'
+        : dbRes.statusCode === 404
+        ? 'invalid_code'
+        : 'room_error';
     return res.status(dbRes.statusCode || 404).json({
       success: false,
-      error: dbRes.statusCode === 404 ? 'invalid_code' : 'room_error',
+      error: mappedErr,
       message: dbRes.errorDetail || 'Invalid Room Code'
     });
   }
@@ -382,6 +388,8 @@ io.on('connection', (socket) => {
         hostId: socket.id,
         participants: new Map(),
         riskStates: new Map(),
+        latestTelemetry: null,
+        activeAnalysisTargetId: null,
         screenShares: new Map(),
         selectedScreenAnalysis: null,
         maxParticipants: maxLimit,
@@ -390,8 +398,12 @@ io.on('connection', (socket) => {
         createdAt: Date.now()
       };
 
+      const hostParticipantId = dbRes.data.host_participant_id || null;
       const hostUser = {
         socketId: socket.id,
+        participantId: hostParticipantId,
+        participantRecordId: dbRes.data.host_participant_record_id || null,
+        clientSessionId: null,
         name: cleanName,
         email: authRes.user?.email,
         userId: authRes.user?.id,
@@ -405,6 +417,9 @@ io.on('connection', (socket) => {
       socket.join(roomCode);
       socket.data.roomCode = roomCode;
       socket.data.userName = cleanName;
+      socket.data.participantId = hostParticipantId;
+      socket.data.participantRecordId = dbRes.data.host_participant_record_id || null;
+      socket.data.clientSessionId = null;
       socket.data.authEmail = authRes.user?.email;
       socket.data.authUserId = authRes.user?.id;
       socket.data.authToken = authRes.token;
@@ -413,7 +428,7 @@ io.on('connection', (socket) => {
       socket.data.isHost = true;
       socket.data.canViewSecurity = true;
 
-      console.log(`[Room Created] Code: ${roomCode} (DB #${dbRes.data.room_id}) by Host: ${cleanName} (${socket.id}). Mode: ${roomMode}. Capacity: ${maxLimit}`);
+      console.log(`[Room Created] Code: ${roomCode} (DB #${dbRes.data.room_id}) by Host: ${cleanName} (${hostParticipantId || socket.id}). Mode: ${roomMode}. Capacity: ${maxLimit}`);
 
       if (typeof callback === 'function') {
         callback({
@@ -421,9 +436,14 @@ io.on('connection', (socket) => {
           roomId: dbRes.data.room_id,
           roomCode,
           interviewId: dbRes.data.interview_id,
+          participantId: hostParticipantId,
+          participantRecordId: dbRes.data.host_participant_record_id || null,
+          userId: authRes.user?.id || null,
+          email: authRes.user?.email || null,
           userName: cleanName,
           isHost: true,
           canViewSecurity: true,
+          activeAnalysisTargetId: null,
           roomMode,
           enabledAnalyses,
           existingPeers: [],
@@ -438,10 +458,10 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Validate room code before candidate starts pre-interview eye & voice verification (without prematurely joining WebRTC)
+  // Validate room code before candidate starts pre-interview voice verification (without prematurely joining WebRTC)
   socket.on('validate-room', async (payload, callback) => {
     try {
-      const { roomCode, token: payloadToken } = payload || {};
+      const { roomCode, token: payloadToken, clientSessionId, forceParticipant } = payload || {};
       const authRes = await verifyAuthToken(payloadToken || socket.handshake?.auth?.token);
       if (!authRes.ok) {
         if (typeof callback === 'function') {
@@ -456,15 +476,21 @@ io.on('connection', (socket) => {
       }
 
       const formattedCode = (roomCode || '').toUpperCase().trim();
+      const qParams = new URLSearchParams();
+      if (forceParticipant !== false) qParams.set('force_participant', 'true');
+      if (clientSessionId) qParams.set('client_session_id', String(clientSessionId).trim());
+      const qStr = qParams.toString() ? `?${qParams.toString()}` : '';
       const dbCheck = await callBackendRoomApi(
-        `/api/rooms/validate/${encodeURIComponent(formattedCode)}`,
+        `/api/rooms/validate/${encodeURIComponent(formattedCode)}${qStr}`,
         authRes.token,
         'GET',
         null
       );
       if (!dbCheck.ok) {
         const mappedError =
-          dbCheck.statusCode === 404
+          dbCheck.statusCode === 403
+            ? 'user_blocked'
+            : dbCheck.statusCode === 404
             ? 'invalid_code'
             : dbCheck.statusCode === 401
             ? 'auth_required'
@@ -519,7 +545,14 @@ io.on('connection', (socket) => {
   // Join room (Protected: requires valid non-expired auth token)
   socket.on('join-room', async (payload, callback) => {
     try {
-      const { roomCode, userName, token: payloadToken, forceParticipant, isHost: payloadIsHost } = payload || {};
+      const {
+        roomCode,
+        userName,
+        token: payloadToken,
+        forceParticipant,
+        clientSessionId,
+        isHost: payloadIsHost
+      } = payload || {};
       const authRes = await verifyAuthToken(payloadToken || socket.handshake?.auth?.token);
       if (!authRes.ok) {
         if (typeof callback === 'function') {
@@ -535,22 +568,39 @@ io.on('connection', (socket) => {
 
       const formattedCode = (roomCode || '').toUpperCase().trim();
       const cleanName = (userName || authRes.user?.name || 'Participant').trim();
+      const cleanCsid = clientSessionId ? String(clientSessionId).trim().slice(0, 64) : null;
+      const shouldForceParticipant = Boolean(forceParticipant || payloadIsHost === false);
       let room = rooms.get(formattedCode);
       const isAlreadyInRoom = Boolean(room && room.participants.has(socket.id));
 
       // If user is already registered in this active socket room (e.g. JoinCard -> CallScreen mount), return live peers without duplicating DB row
       if (isAlreadyInRoom) {
+        const selfEntry = room.participants.get(socket.id);
         const existingPeers = Array.from(room.participants.values())
-          .filter(p => p.socketId !== socket.id)
-          .map(p => ({ peerId: p.socketId, peerName: p.name, isHost: p.isHost, userId: p.userId || null }));
+          .filter((p) => p.socketId !== socket.id)
+          .map((p) => ({
+            peerId: p.socketId,
+            peerName: p.name,
+            participantId: p.participantId || null,
+            email: p.email || null,
+            isHost: p.isHost,
+            userId: p.userId || null,
+            canViewSecurity: Boolean(p.canViewSecurity)
+          }));
 
         return callback({
           success: true,
           roomId: room.dbRoomId || null,
           roomCode: formattedCode,
           interviewId: room.dbInterviewId || null,
+          participantId: selfEntry.participantId || null,
+          participantRecordId: selfEntry.participantRecordId || null,
+          userId: selfEntry.userId || null,
+          email: selfEntry.email || null,
           userName: cleanName,
-          isHost: room.participants.get(socket.id).isHost,
+          isHost: selfEntry.isHost,
+          canViewSecurity: Boolean(selfEntry.canViewSecurity),
+          activeAnalysisTargetId: room.activeAnalysisTargetId || null,
           roomMode: room.roomMode || 'interview',
           enabledAnalyses: Array.isArray(room.enabledAnalyses) ? room.enabledAnalyses : [],
           existingPeers,
@@ -561,11 +611,15 @@ io.on('connection', (socket) => {
       // Validate room existence, active state, and persist membership in MySQL
       const dbJoin = await callBackendRoomApi('/api/rooms/join', authRes.token, 'POST', {
         room_code: formattedCode,
-        user_name: cleanName
+        user_name: cleanName,
+        force_participant: shouldForceParticipant,
+        client_session_id: cleanCsid
       });
       if (!dbJoin.ok) {
         const mappedError =
-          dbJoin.statusCode === 404
+          dbJoin.statusCode === 403
+            ? 'user_blocked'
+            : dbJoin.statusCode === 404
             ? 'invalid_code'
             : dbJoin.statusCode === 401
             ? 'auth_required'
@@ -583,7 +637,9 @@ io.on('connection', (socket) => {
         return;
       }
 
-      const isHostMember = (forceParticipant || payloadIsHost === false) ? false : Boolean(dbJoin.data.is_host);
+      const isHostMember = shouldForceParticipant ? false : Boolean(dbJoin.data.is_host);
+      const joinedParticipantId = dbJoin.data.participant_id || null;
+      const joinedRecordId = dbJoin.data.participant_record_id || null;
 
       if (!room) {
         room = {
@@ -593,6 +649,8 @@ io.on('connection', (socket) => {
           hostId: isHostMember ? socket.id : null,
           participants: new Map(),
           riskStates: new Map(),
+          latestTelemetry: null,
+          activeAnalysisTargetId: null,
           screenShares: new Map(),
           selectedScreenAnalysis: null,
           maxParticipants: dbJoin.data.max_participants || MAX_ROOM_PARTICIPANTS,
@@ -617,19 +675,30 @@ io.on('connection', (socket) => {
       }
 
       // Collect existing peers before adding this participant
-      const existingPeers = Array.from(room.participants.values())
-        .map(p => ({ peerId: p.socketId, peerName: p.name, isHost: p.isHost, userId: p.userId || null }));
+      const existingPeers = Array.from(room.participants.values()).map((p) => ({
+        peerId: p.socketId,
+        peerName: p.name,
+        participantId: p.participantId || null,
+        email: p.email || null,
+        isHost: p.isHost,
+        userId: p.userId || null,
+        canViewSecurity: Boolean(p.canViewSecurity)
+      }));
 
       if (isHostMember && !room.hostId) {
         room.hostId = socket.id;
       }
 
+      // Newly joined candidates ALWAYS default to normal video call (no AI security privileges)
       const canViewSecurityMember = isHostMember
         ? true
-        : (forceParticipant ? false : Boolean(dbJoin.data.can_view_security));
+        : (shouldForceParticipant ? false : Boolean(dbJoin.data.can_view_security));
 
       const newParticipant = {
         socketId: socket.id,
+        participantId: joinedParticipantId,
+        participantRecordId: joinedRecordId,
+        clientSessionId: cleanCsid,
         name: cleanName,
         email: authRes.user?.email,
         userId: authRes.user?.id,
@@ -641,6 +710,9 @@ io.on('connection', (socket) => {
       socket.join(formattedCode);
       socket.data.roomCode = formattedCode;
       socket.data.userName = cleanName;
+      socket.data.participantId = joinedParticipantId;
+      socket.data.participantRecordId = joinedRecordId;
+      socket.data.clientSessionId = cleanCsid;
       socket.data.authEmail = authRes.user?.email;
       socket.data.authUserId = authRes.user?.id;
       socket.data.authToken = authRes.token;
@@ -649,16 +721,31 @@ io.on('connection', (socket) => {
       socket.data.isHost = isHostMember;
       socket.data.canViewSecurity = canViewSecurityMember;
 
-      console.log(`[Participant Joined] Code: ${formattedCode} - ${cleanName} (${socket.id}). Total: ${room.participants.size}/${maxLimit}`);
+      console.log(`[Participant Joined] Code: ${formattedCode} - ${cleanName} (${joinedParticipantId || socket.id}). Total: ${room.participants.size}/${maxLimit}`);
 
       // Notify all existing peers in the room that a new participant has joined
       socket.to(formattedCode).emit('user-joined', {
         peerId: socket.id,
         peerName: cleanName,
+        participantId: joinedParticipantId,
+        email: authRes.user?.email || null,
         userId: authRes.user?.id || null,
         isHost: isHostMember,
+        canViewSecurity: canViewSecurityMember,
         totalParticipants: room.participants.size
       });
+
+      // Immediately notify Host socket(s) to refresh Access Privilege & Manage All lists
+      for (const p of room.participants.values()) {
+        if (p.isHost && p.socketId !== socket.id) {
+          io.to(p.socketId).emit('participants-roster-updated', {
+            roomCode: formattedCode,
+            participantId: joinedParticipantId,
+            reason: 'joined',
+            timestampMs: Date.now()
+          });
+        }
+      }
 
       if (typeof callback === 'function') {
         callback({
@@ -666,9 +753,14 @@ io.on('connection', (socket) => {
           roomId: dbJoin.data.room_id,
           roomCode: formattedCode,
           interviewId: dbJoin.data.interview_id || room.dbInterviewId || null,
+          participantId: joinedParticipantId,
+          participantRecordId: joinedRecordId,
+          userId: authRes.user?.id || null,
+          email: authRes.user?.email || null,
           userName: cleanName,
           isHost: isHostMember,
           canViewSecurity: canViewSecurityMember,
+          activeAnalysisTargetId: room.activeAnalysisTargetId || null,
           roomMode: room.roomMode || dbJoin.data.room_mode || 'interview',
           enabledAnalyses: Array.isArray(room.enabledAnalyses)
             ? room.enabledAnalyses
@@ -742,8 +834,10 @@ io.on('connection', (socket) => {
 
     const room = rooms.get(code);
     const targetPeerKey = assessment.participant_id || socket.id;
+    const resolvedPeerId = assessment.peer_id || targetPeerKey;
     const entry = {
-      peerId: assessment.peer_id || targetPeerKey,
+      peerId: resolvedPeerId,
+      socketId: socket.id,
       participantName: assessment.participant_name || socket.data.userName || 'Participant',
       isHost: Boolean(assessment.role === 'interviewer'),
       assessment,
@@ -762,53 +856,298 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Live Complete AI Security Telemetry sync — STRICTLY gated to Host & explicitly permitted participants
+  socket.on('security-telemetry-update', ({ roomCode, telemetry }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code) || !telemetry) return;
+    if (!socket.data.isHost && !socket.data.canViewSecurity) return;
+
+    const room = rooms.get(code);
+    room.latestTelemetry = { ...telemetry, updatedAt: Date.now() };
+    for (const p of room.participants.values()) {
+      if (p.socketId !== socket.id && (p.isHost || p.canViewSecurity)) {
+        io.to(p.socketId).emit('security-telemetry-updated', room.latestTelemetry);
+      }
+    }
+  });
+
   socket.on('request-risk-state', ({ roomCode }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
     if (!code || !rooms.has(code)) return;
     if (!socket.data.isHost && !socket.data.canViewSecurity) {
       socket.emit('room-risk-snapshot', []);
+      socket.emit('room-telemetry-snapshot', null);
+      socket.emit('active-analysis-target-updated', { roomCode: code, activeParticipantId: null });
       return;
     }
     const room = rooms.get(code);
-    if (!room.riskStates) return;
-    socket.emit('room-risk-snapshot', Array.from(room.riskStates.values()));
+    socket.emit('room-risk-snapshot', room.riskStates ? Array.from(room.riskStates.values()) : []);
+    socket.emit('room-telemetry-snapshot', room.latestTelemetry || null);
+    socket.emit('active-analysis-target-updated', {
+      roomCode: code,
+      activeParticipantId: room.activeAnalysisTargetId || null
+    });
   });
 
-  // Host grants/revokes AI Security Dashboard permission (authoritatively synced with MySQL via FastAPI)
-  socket.on('security-permission-sync', async ({ roomCode, targetUserId, targetPeerId, canViewSecurity }) => {
+  // HOST ONLY: grants/revokes AI Security privilege for an individual candidate (verified against MySQL via FastAPI)
+  socket.on('security-permission-sync', async ({ roomCode, targetUserId, targetParticipantId, targetPeerId, canViewSecurity }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
-    if (!code || !rooms.has(code) || !socket.data.isHost) return;
+    if (!code || !rooms.has(code)) return;
+    if (!socket.data.isHost) return;
     const room = rooms.get(code);
 
     let verifiedGranted = Boolean(canViewSecurity);
-    if (socket.data.authToken && targetUserId) {
+    let verifiedPid = targetParticipantId || null;
+    if (socket.data.authToken && (targetParticipantId || targetUserId)) {
       const dbList = await callBackendRoomApi(`/api/rooms/${encodeURIComponent(code)}/participants`, socket.data.authToken, 'GET', null);
       if (!dbList.ok) return;
-      const matchRow = (dbList.data?.participants || []).find((p) => Number(p.user_id) === Number(targetUserId));
-      if (!matchRow) return;
+      const allRows = dbList.data?.participants || [];
+      const matchRow = targetParticipantId
+        ? allRows.find((p) => p.participant_id === targetParticipantId)
+        : allRows.find((p) => !p.is_host && Number(p.user_id) === Number(targetUserId));
+      if (!matchRow || matchRow.is_host) return;
       verifiedGranted = Boolean(matchRow.can_view_security);
+      verifiedPid = matchRow.participant_id || verifiedPid;
+      if (dbList.data?.active_analysis_target_id !== undefined) {
+        room.activeAnalysisTargetId = dbList.data.active_analysis_target_id || null;
+      }
     }
 
     for (const p of room.participants.values()) {
-      const matchesPeer = targetPeerId && p.socketId === targetPeerId;
-      const matchesUser = targetUserId && p.userId && Number(p.userId) === Number(targetUserId) && !p.isHost;
-      if (matchesPeer || matchesUser) {
+      if (p.isHost) continue;
+      const matchesPid = verifiedPid && p.participantId && p.participantId === verifiedPid;
+      const matchesPeer = !verifiedPid && targetPeerId && p.socketId === targetPeerId;
+      const matchesUser =
+        !verifiedPid &&
+        !targetPeerId &&
+        targetUserId &&
+        p.userId &&
+        Number(p.userId) === Number(targetUserId);
+      if (matchesPid || matchesPeer || matchesUser) {
         p.canViewSecurity = verifiedGranted;
         const targetSock = io.sockets.sockets.get(p.socketId);
         if (targetSock) {
           targetSock.data.canViewSecurity = verifiedGranted;
           targetSock.emit('security-permission-updated', {
             roomCode: code,
+            participantId: p.participantId || null,
             canViewSecurity: verifiedGranted,
             updatedBy: socket.data.userName || 'Host',
             timestampMs: Date.now()
           });
-          if (verifiedGranted && room.riskStates) {
-            targetSock.emit('room-risk-snapshot', Array.from(room.riskStates.values()));
+          if (verifiedGranted) {
+            targetSock.emit('room-risk-snapshot', room.riskStates ? Array.from(room.riskStates.values()) : []);
+            targetSock.emit('room-telemetry-snapshot', room.latestTelemetry || null);
+            targetSock.emit('active-analysis-target-updated', {
+              roomCode: code,
+              activeParticipantId: room.activeAnalysisTargetId || null
+            });
+            targetSock.emit('room-screen-snapshot', {
+              screenShares: room.screenShares ? Array.from(room.screenShares.values()) : [],
+              selectedScreenAnalysis: room.selectedScreenAnalysis || null,
+              screenAnalysisResults: room.screenAnalysisResults
+                ? Array.from(room.screenAnalysisResults.values())
+                : []
+            });
           } else {
             targetSock.emit('room-risk-snapshot', []);
+            targetSock.emit('room-telemetry-snapshot', null);
+            targetSock.emit('active-analysis-target-updated', {
+              roomCode: code,
+              activeParticipantId: null
+            });
           }
         }
+      }
+    }
+
+    if (!verifiedGranted && verifiedPid && room.activeAnalysisTargetId === verifiedPid) {
+      room.activeAnalysisTargetId = null;
+      room.latestTelemetry = null;
+      if (room.riskStates) room.riskStates.delete(verifiedPid);
+      for (const p of room.participants.values()) {
+        if (p.isHost || p.canViewSecurity) {
+          io.to(p.socketId).emit('active-analysis-target-updated', {
+            roomCode: code,
+            activeParticipantId: null,
+            reason: 'permission_revoked'
+          });
+        }
+      }
+    }
+
+    for (const p of room.participants.values()) {
+      if (p.isHost) {
+        io.to(p.socketId).emit('participants-roster-updated', { roomCode: code, timestampMs: Date.now() });
+      }
+    }
+  });
+
+  // HOST ONLY: cuts a candidate from the live call or blocks them from rejoining this room code
+  socket.on('moderate-participant', async ({ roomCode, targetUserId, targetParticipantId, targetPeerId, action }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code)) return;
+    if (!socket.data.isHost) return;
+    if (!['kick', 'block', 'unblock'].includes(action)) return;
+
+    const room = rooms.get(code);
+    let verifiedPid = targetParticipantId || null;
+    let verifiedUserId = targetUserId || null;
+    let isSameAccountCandidate = false;
+    if (socket.data.authToken && (targetParticipantId || targetUserId)) {
+      const dbList = await callBackendRoomApi(`/api/rooms/${encodeURIComponent(code)}/participants`, socket.data.authToken, 'GET', null);
+      if (!dbList.ok) return;
+      const allRows = dbList.data?.participants || [];
+      const targetIsSameAcct = Boolean(targetUserId && Number(targetUserId) === Number(socket.data.authUserId));
+      let matchRow = targetParticipantId
+        ? allRows.find((p) => p.participant_id === targetParticipantId)
+        : null;
+      // Distinct non-creator account fallback: handles Cut -> rapid rejoin rotating participant_uid
+      if (!matchRow && targetUserId && !targetIsSameAcct) {
+        matchRow = allRows.find((p) => !p.is_host && Number(p.user_id) === Number(targetUserId));
+      }
+      if (!matchRow || matchRow.is_host) return;
+      if (action === 'block' && !matchRow.is_blocked) return;
+      if (action === 'unblock' && matchRow.is_blocked) return;
+      if (action === 'kick' && matchRow.is_active) return;
+      verifiedPid = matchRow.participant_id || verifiedPid;
+      verifiedUserId = matchRow.user_id || verifiedUserId;
+      isSameAccountCandidate = Boolean(verifiedUserId && Number(verifiedUserId) === Number(socket.data.authUserId));
+      if (dbList.data?.active_analysis_target_id !== undefined) {
+        room.activeAnalysisTargetId = dbList.data.active_analysis_target_id || null;
+      }
+    }
+
+    if (action === 'kick' || action === 'block') {
+      const toRemove = [];
+      for (const p of room.participants.values()) {
+        if (p.isHost || p.socketId === socket.id) continue;
+        const matchesPid = verifiedPid && p.participantId && p.participantId === verifiedPid;
+        const matchesPeer = targetPeerId && p.socketId === targetPeerId;
+        const matchesAccount =
+          !isSameAccountCandidate &&
+          verifiedUserId &&
+          p.userId &&
+          Number(p.userId) === Number(verifiedUserId);
+        if (matchesPid || matchesPeer || matchesAccount) {
+          toRemove.push(p);
+        }
+      }
+
+      for (const victim of toRemove) {
+        const victimSock = io.sockets.sockets.get(victim.socketId);
+        const actorName = socket.data.userName || 'Host';
+        const reason =
+          action === 'block'
+            ? `Your access has been blocked from joining room ${code} by ${actorName}.`
+            : `You were cut from room ${code} by ${actorName}.`;
+
+        room.participants.delete(victim.socketId);
+        if (room.riskStates) {
+          room.riskStates.delete(victim.socketId);
+          if (victim.participantId) room.riskStates.delete(victim.participantId);
+        }
+        if (victim.participantId && room.activeAnalysisTargetId === victim.participantId) {
+          room.activeAnalysisTargetId = null;
+          room.latestTelemetry = null;
+          io.to(code).emit('active-analysis-target-updated', {
+            roomCode: code,
+            activeParticipantId: null,
+            reason: action
+          });
+        }
+
+        if (room.screenShares) {
+          let removedAnyShare = false;
+          let removedSelected = false;
+          for (const [sid, share] of room.screenShares.entries()) {
+            if (share.ownerId === victim.socketId) {
+              room.screenShares.delete(sid);
+              if (room.screenAnalysisResults) room.screenAnalysisResults.delete(sid);
+              removedAnyShare = true;
+              if (room.selectedScreenAnalysis && room.selectedScreenAnalysis.sourceId === sid) {
+                removedSelected = true;
+              }
+            }
+          }
+          if (removedAnyShare) {
+            io.to(code).emit('screen-shares-updated', {
+              screenShares: Array.from(room.screenShares.values())
+            });
+          }
+          if (removedSelected) {
+            room.selectedScreenAnalysis = {
+              ...room.selectedScreenAnalysis,
+              active: false,
+              statusLabel: 'SCREEN UNAVAILABLE',
+              reason: `${victim.name} was removed while sharing this screen.`,
+              updatedAt: Date.now()
+            };
+            io.to(code).emit('screen-analysis-selected', room.selectedScreenAnalysis);
+          }
+        }
+
+        if (victimSock) {
+          victimSock.emit('participant-removed', {
+            roomCode: code,
+            participantId: victim.participantId || null,
+            action,
+            reason,
+            removedBy: actorName,
+            timestampMs: Date.now()
+          });
+          victimSock.leave(code);
+          delete victimSock.data.roomCode;
+          victimSock.data.canViewSecurity = false;
+        }
+
+        io.to(code).emit('user-left', {
+          message: action === 'block' ? 'Participant Blocked' : 'Participant Removed',
+          disconnectedId: victim.socketId,
+          participantId: victim.participantId || null,
+          userName: victim.name,
+          totalParticipants: room.participants.size,
+          removed: true,
+          action
+        });
+      }
+    }
+
+    for (const p of room.participants.values()) {
+      if (p.isHost) {
+        io.to(p.socketId).emit('participants-roster-updated', { roomCode: code, timestampMs: Date.now() });
+      }
+    }
+  });
+
+  // HOST ONLY: synchronize single selected active candidate for AI analysis
+  socket.on('active-analysis-target-select', async ({ roomCode, targetParticipantId }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code) || !socket.data.isHost) return;
+    const room = rooms.get(code);
+    const cleanedPid = targetParticipantId ? String(targetParticipantId).trim() : null;
+
+    if (cleanedPid && socket.data.authToken) {
+      const dbList = await callBackendRoomApi(`/api/rooms/${encodeURIComponent(code)}/participants`, socket.data.authToken, 'GET', null);
+      if (!dbList.ok) return;
+      const matchRow = (dbList.data?.participants || []).find((p) => p.participant_id === cleanedPid);
+      if (!matchRow || matchRow.is_host || !matchRow.is_active || matchRow.is_blocked || !matchRow.can_view_security) {
+        return;
+      }
+    }
+
+    room.activeAnalysisTargetId = cleanedPid;
+    room.latestTelemetry = null;
+    if (room.riskStates) room.riskStates.clear();
+
+    for (const p of room.participants.values()) {
+      if (p.isHost || p.canViewSecurity) {
+        io.to(p.socketId).emit('active-analysis-target-updated', {
+          roomCode: code,
+          activeParticipantId: cleanedPid,
+          updatedBy: socket.data.userName || 'Host',
+          timestampMs: Date.now()
+        });
       }
     }
   });
@@ -849,6 +1188,9 @@ io.on('connection', (socket) => {
         screenShares: Array.from(room.screenShares.values())
       });
     }
+    if (room.screenAnalysisResults) {
+      room.screenAnalysisResults.delete(sourceId);
+    }
     if (room.selectedScreenAnalysis && room.selectedScreenAnalysis.sourceId === sourceId) {
       room.selectedScreenAnalysis = {
         ...room.selectedScreenAnalysis,
@@ -864,7 +1206,7 @@ io.on('connection', (socket) => {
   socket.on('screen-analysis-select', ({ roomCode, sourceId }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
     if (!code || !rooms.has(code)) return;
-    if (!socket.data.isHost) return; // Interviewer controls selected analysis source
+    if (!socket.data.isHost && !socket.data.canViewSecurity) return; // Host & privileged participants control screen source
     const room = rooms.get(code);
 
     if (!sourceId) {
@@ -902,32 +1244,61 @@ io.on('connection', (socket) => {
     io.to(code).emit('screen-analysis-selected', room.selectedScreenAnalysis);
   });
 
-  socket.on('screen-analysis-status', ({ roomCode, sourceId, statusLabel, activityState, visualContentProfile, unexpectedChangeDetected }) => {
+  socket.on('screen-analysis-status', ({ roomCode, sourceId, sourceLabel, statusLabel, activityState, visualContentProfile, unexpectedChangeDetected, applicationSwitchDetected, externalOverlayDetected, frameChangeScore, edgeDensityScore, switchCountInWindow, resolution, observations, timestampMs }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
-    if (!code || !rooms.has(code) || !socket.data.isHost) return;
+    if (!code || !rooms.has(code) || (!socket.data.isHost && !socket.data.canViewSecurity)) return;
+    if (!sourceId) return;
     const room = rooms.get(code);
-    if (!room.selectedScreenAnalysis || room.selectedScreenAnalysis.sourceId !== sourceId) return;
+    if (!room.screenAnalysisResults) room.screenAnalysisResults = new Map();
 
-    room.selectedScreenAnalysis = {
-      ...room.selectedScreenAnalysis,
-      statusLabel: statusLabel || room.selectedScreenAnalysis.statusLabel,
+    const foundShare = room.screenShares ? room.screenShares.get(sourceId) : null;
+    const record = {
+      sourceId,
+      label: sourceLabel || foundShare?.label || sourceId,
+      ownerName: foundShare?.ownerName || 'Participant',
+      displaySurface: foundShare?.displaySurface || null,
+      statusLabel: statusLabel || 'ANALYSIS ACTIVE',
       activityState: activityState || null,
       visualContentProfile: visualContentProfile || null,
       unexpectedChangeDetected: Boolean(unexpectedChangeDetected),
+      applicationSwitchDetected: Boolean(applicationSwitchDetected),
+      externalOverlayDetected: Boolean(externalOverlayDetected),
+      frameChangeScore: frameChangeScore ?? null,
+      edgeDensityScore: edgeDensityScore ?? null,
+      switchCountInWindow: switchCountInWindow ?? 0,
+      resolution: resolution || null,
+      observations: Array.isArray(observations) ? observations : [],
+      timestampMs: timestampMs || Date.now(),
       updatedAt: Date.now()
     };
-    const sanitizedForParticipant = {
-      ...room.selectedScreenAnalysis,
+    room.screenAnalysisResults.set(sourceId, record);
+
+    if (room.selectedScreenAnalysis && room.selectedScreenAnalysis.sourceId === sourceId) {
+      room.selectedScreenAnalysis = {
+        ...room.selectedScreenAnalysis,
+        statusLabel: record.statusLabel,
+        activityState: record.activityState,
+        visualContentProfile: record.visualContentProfile,
+        unexpectedChangeDetected: record.unexpectedChangeDetected,
+        updatedAt: record.updatedAt
+      };
+    }
+
+    const sanitized = {
+      ...record,
       activityState: null,
       visualContentProfile: null,
-      unexpectedChangeDetected: false
+      unexpectedChangeDetected: false,
+      applicationSwitchDetected: false,
+      externalOverlayDetected: false,
+      observations: []
     };
     for (const p of room.participants.values()) {
       if (p.socketId === socket.id) continue;
       if (p.isHost || p.canViewSecurity) {
-        io.to(p.socketId).emit('screen-analysis-status-updated', room.selectedScreenAnalysis);
+        io.to(p.socketId).emit('screen-analysis-status-updated', record);
       } else {
-        io.to(p.socketId).emit('screen-analysis-status-updated', sanitizedForParticipant);
+        io.to(p.socketId).emit('screen-analysis-status-updated', sanitized);
       }
     }
   });
@@ -949,11 +1320,14 @@ io.on('connection', (socket) => {
       : null;
     socket.emit('room-screen-snapshot', {
       screenShares: room.screenShares ? Array.from(room.screenShares.values()) : [],
-      selectedScreenAnalysis: selectedPayload
+      selectedScreenAnalysis: selectedPayload,
+      screenAnalysisResults: canView && room.screenAnalysisResults
+        ? Array.from(room.screenAnalysisResults.values())
+        : []
     });
   });
 
-  // Synchronized Pre/In-Call Eye & Voice Verification Bottom Popup Alerts (Relevant Candidate <-> Host ONLY)
+  // Synchronized Pre/In-Call Voice Verification Bottom Popup Alerts (Relevant Candidate <-> Host ONLY)
   socket.on('verification-alert', ({ roomCode, alertType, severity, message, clear, participantName, directionKey, timestampMs }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
     if (!code || !rooms.has(code) || !alertType) return;
@@ -970,7 +1344,7 @@ io.on('connection', (socket) => {
       timestampMs: timestampMs || Date.now()
     };
     for (const p of room.participants.values()) {
-      if (p.socketId === socket.id || p.isHost) {
+      if (p.socketId === socket.id || p.isHost || p.canViewSecurity) {
         io.to(p.socketId).emit('verification-alert', alertPayload);
       }
     }
@@ -998,9 +1372,21 @@ function handleUserLeave(socket) {
   console.log(`[User Left] ${userName} (${socket.id}) from room ${roomCode}`);
 
   // Remove participant from room
+  const leavingParticipantId = socket.data.participantId || null;
+  const leavingClientSessionId = socket.data.clientSessionId || null;
   room.participants.delete(socket.id);
   if (room.riskStates) {
     room.riskStates.delete(socket.id);
+    if (leavingParticipantId) room.riskStates.delete(leavingParticipantId);
+  }
+  if (leavingParticipantId && room.activeAnalysisTargetId === leavingParticipantId) {
+    room.activeAnalysisTargetId = null;
+    room.latestTelemetry = null;
+    socket.to(roomCode).emit('active-analysis-target-updated', {
+      roomCode,
+      activeParticipantId: null,
+      reason: 'disconnected'
+    });
   }
   if (room.screenShares) {
     let removedSelected = false;
@@ -1008,6 +1394,7 @@ function handleUserLeave(socket) {
     for (const [sid, share] of room.screenShares.entries()) {
       if (share.ownerId === socket.id) {
         room.screenShares.delete(sid);
+        if (room.screenAnalysisResults) room.screenAnalysisResults.delete(sid);
         removedAny = true;
         if (room.selectedScreenAnalysis && room.selectedScreenAnalysis.sourceId === sid) {
           removedSelected = true;
@@ -1035,11 +1422,24 @@ function handleUserLeave(socket) {
   socket.to(roomCode).emit('user-left', {
     message: 'Participant Disconnected',
     disconnectedId: socket.id,
+    participantId: leavingParticipantId,
     userName,
     totalParticipants: room.participants.size
   });
 
-  // If room is empty, clean it up
+  // Notify Host socket(s) to immediately update roster
+  for (const p of room.participants.values()) {
+    if (p.isHost) {
+      io.to(p.socketId).emit('participants-roster-updated', {
+        roomCode,
+        participantId: leavingParticipantId,
+        reason: 'left',
+        timestampMs: Date.now()
+      });
+    }
+  }
+
+  // If room is empty or Host left, clean it up
   const shouldEndInDb = room.participants.size === 0 || Boolean(socket.data.isHost);
   if (room.participants.size === 0) {
     rooms.delete(roomCode);
@@ -1051,15 +1451,16 @@ function handleUserLeave(socket) {
   if (socket.data.authToken) {
     callBackendRoomApi('/api/rooms/leave', socket.data.authToken, 'POST', {
       room_code: roomCode,
-      end_room: shouldEndInDb
+      end_room: shouldEndInDb,
+      participant_id: leavingParticipantId,
+      client_session_id: leavingClientSessionId
     }).catch(() => {});
 
-    // Clear temporary eye calibration and voice baseline templates when call ends or participant leaves
+    // Clear temporary voice baseline template when call ends or participant leaves
     const resetBody = {
       session_id: roomCode,
-      participant_id: shouldEndInDb ? null : (socket.data.userName || 'local')
+      participant_id: shouldEndInDb ? null : (leavingParticipantId || socket.data.userName || 'local')
     };
-    callBackendRoomApi('/api/calibration/eye/reset', socket.data.authToken, 'POST', resetBody).catch(() => {});
     callBackendRoomApi('/api/voice/reset', socket.data.authToken, 'POST', resetBody).catch(() => {});
   }
 

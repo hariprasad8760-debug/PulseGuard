@@ -5,9 +5,60 @@
  * Completely separate from Node.js WebRTC signaling on port 3001.
  */
 
-const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000')
-  .trim()
-  .replace(/\/+$/, '');
+const ENV_API_URL = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const DEFAULT_DEV_API_URL =
+  typeof window !== 'undefined' && window.location?.hostname
+    ? `${window.location.protocol}//${window.location.hostname}:8000`
+    : 'http://localhost:8000';
+const API_BASE_URL = ENV_API_URL || DEFAULT_DEV_API_URL;
+
+const AUTH_STORAGE_KEYS = [
+  'pg_auth_token',
+  'pg_user_id',
+  'pg_user_name',
+  'pg_user_email',
+  'pg_user_role',
+  'pg_auth_expires_at',
+  'pg_auth_remember_me'
+];
+
+/**
+ * Extracts a safe, human-readable error message from FastAPI/Pydantic JSON responses.
+ * Prevents React crashes when FastAPI 422 returns `detail` as an array of error objects.
+ */
+export function extractApiError(data, fallback = 'Request failed. Please try again.') {
+  if (!data) return fallback;
+  const detail = data.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail.trim();
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const field = Array.isArray(item.loc)
+            ? item.loc.filter((part) => part !== 'body').join('.')
+            : '';
+          const msg = item.msg || item.message || '';
+          if (field && msg) return `${field}: ${msg}`;
+          return msg || null;
+        }
+        return null;
+      })
+      .filter(Boolean);
+    if (messages.length > 0) {
+      return messages.join(' ');
+    }
+  }
+  if (typeof data.message === 'string' && data.message.trim()) {
+    return data.message.trim();
+  }
+  if (typeof data.error === 'string' && data.error.trim()) {
+    return data.error.trim();
+  }
+  return fallback;
+}
 
 /**
  * Checks connectivity with the Python FastAPI health endpoint.
@@ -130,18 +181,21 @@ export { API_BASE_URL };
  * @param {string} [roomCode] - Optional room session identifier
  * @returns {Promise<{ success: boolean, data?: object, error?: string }>}
  */
-export async function detectFaceFromFrame(frameBase64, roomCode = null) {
+export async function detectFaceFromFrame(frameBase64, roomCode = null, participantId = null) {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6000);
 
+    const payload = {
+      frame_base64: frameBase64,
+      room_code: roomCode
+    };
+    if (participantId) payload.participant_id = participantId;
+
     const response = await fetch(`${API_BASE_URL}/api/face/detect`, {
       method: 'POST',
       headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        frame_base64: frameBase64,
-        room_code: roomCode
-      }),
+      body: JSON.stringify(payload),
       signal: controller.signal
     });
 
@@ -153,6 +207,7 @@ export async function detectFaceFromFrame(frameBase64, roomCode = null) {
         success: false,
         statusCode: response.status,
         forbidden: response.status === 403,
+        unavailable: response.status === 503,
         error: errData.detail || `HTTP ${response.status}: ${response.statusText}`
       };
     }
@@ -178,19 +233,22 @@ export async function detectFaceFromFrame(frameBase64, roomCode = null) {
  * @param {string} [sessionId] - Optional room or call identifier
  * @returns {Promise<{ success: boolean, data?: object, error?: string }>}
  */
-export async function analyzeRPPGSequence(frames, fps = null, sessionId = null) {
+export async function analyzeRPPGSequence(frames, fps = null, sessionId = null, participantId = null) {
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+
+    const payload = {
+      frames,
+      fps,
+      session_id: sessionId
+    };
+    if (participantId) payload.participant_id = participantId;
 
     const response = await fetch(`${API_BASE_URL}/api/rppg/analyze`, {
       method: 'POST',
       headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        frames,
-        fps,
-        session_id: sessionId
-      }),
+      body: JSON.stringify(payload),
       signal: controller.signal
     });
 
@@ -202,6 +260,7 @@ export async function analyzeRPPGSequence(frames, fps = null, sessionId = null) 
         success: false,
         statusCode: response.status,
         forbidden: response.status === 403,
+        unavailable: response.status === 503,
         error: errData.detail || `HTTP ${response.status}: ${response.statusText}`
       };
     }
@@ -227,19 +286,22 @@ export async function analyzeRPPGSequence(frames, fps = null, sessionId = null) 
  * @param {string|null} [sessionId] - Optional room or call identifier
  * @returns {Promise<{ success: boolean, unavailable?: boolean, data?: object, error?: string }>}
  */
-export async function analyzeDeepfakeFrame(frameBase64, boundingBox = null, sessionId = null) {
+export async function analyzeDeepfakeFrame(frameBase64, boundingBox = null, sessionId = null, participantId = null) {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 8000);
 
+    const payload = {
+      frame_base64: frameBase64,
+      bounding_box: boundingBox,
+      session_id: sessionId
+    };
+    if (participantId) payload.participant_id = participantId;
+
     const response = await fetch(`${API_BASE_URL}/api/deepfake/analyze`, {
       method: 'POST',
       headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        frame_base64: frameBase64,
-        bounding_box: boundingBox,
-        session_id: sessionId
-      }),
+      body: JSON.stringify(payload),
       signal: controller.signal
     });
 
@@ -341,22 +403,6 @@ export async function resetLipSession(sessionId, participantId = null) {
   }
 }
 
-export async function analyzeGazeSequence(payload) {
-  return postAiJson('/api/gaze/analyze', payload, 8000, 'Eye gaze analysis');
-}
-
-export async function resetGazeSession(sessionId, participantId = null) {
-  try {
-    await fetch(`${API_BASE_URL}/api/gaze/reset`, {
-      method: 'POST',
-      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
-    });
-  } catch {
-    // Non-blocking cleanup failure
-  }
-}
-
 export async function assessRiskState(payload) {
   return postAiJson('/api/risk/assess', payload, 8000, 'Risk assessment');
 }
@@ -403,50 +449,81 @@ export async function resetScreenSession(sessionId, sourceId = null) {
   }
 }
 
+function getActiveAuthStorage() {
+  try {
+    if (localStorage.getItem('pg_auth_token')) {
+      return localStorage;
+    }
+  } catch {}
+  try {
+    if (sessionStorage.getItem('pg_auth_token')) {
+      return sessionStorage;
+    }
+  } catch {}
+  return null;
+}
+
+function clearStorageKeys(storage) {
+  if (!storage) return;
+  AUTH_STORAGE_KEYS.forEach((key) => {
+    try {
+      storage.removeItem(key);
+    } catch {}
+  });
+}
+
 /**
- * Stores authenticated user credentials and expiration cleanly in localStorage.
+ * Stores authenticated user credentials and expiration cleanly in localStorage (rememberMe=true)
+ * or sessionStorage (rememberMe=false), clearing stale keys from the other store.
  */
-export function saveAuthSession({ token, user, expiresAt = null }) {
+export function saveAuthSession({ token, user, expiresAt = null, rememberMe = true }) {
   if (!token || !user?.name) return;
-  localStorage.setItem('pg_auth_token', token);
-  localStorage.setItem('pg_user_name', user.name);
-  localStorage.setItem('pg_user_email', user.email || '');
-  localStorage.setItem('pg_user_role', user.role || 'Participant');
+  const target = rememberMe ? localStorage : sessionStorage;
+  const other = rememberMe ? sessionStorage : localStorage;
+  clearStorageKeys(other);
+
+  target.setItem('pg_auth_token', token);
+  target.setItem('pg_user_name', user.name);
+  target.setItem('pg_user_email', user.email || '');
+  target.setItem('pg_user_role', user.role || 'Participant');
+  target.setItem('pg_auth_remember_me', rememberMe ? '1' : '0');
   if (user.id !== undefined && user.id !== null) {
-    localStorage.setItem('pg_user_id', String(user.id));
+    target.setItem('pg_user_id', String(user.id));
+  } else {
+    target.removeItem('pg_user_id');
   }
   if (expiresAt) {
-    localStorage.setItem('pg_auth_expires_at', String(expiresAt));
+    target.setItem('pg_auth_expires_at', String(expiresAt));
   } else {
-    localStorage.removeItem('pg_auth_expires_at');
+    target.removeItem('pg_auth_expires_at');
   }
 }
 
 /**
- * Clears authentication session tokens locally.
+ * Clears authentication session tokens locally from both localStorage and sessionStorage.
  */
 export function clearLocalAuthSession() {
-  localStorage.removeItem('pg_auth_token');
-  localStorage.removeItem('pg_user_id');
-  localStorage.removeItem('pg_user_name');
-  localStorage.removeItem('pg_user_email');
-  localStorage.removeItem('pg_user_role');
-  localStorage.removeItem('pg_auth_expires_at');
+  clearStorageKeys(localStorage);
+  clearStorageKeys(sessionStorage);
 }
 
 /**
- * Retrieves the currently authenticated user profile from local storage.
+ * Retrieves the currently authenticated user profile from localStorage or sessionStorage.
  * Returns null (Guest Participant mode) if missing, guest token, or locally expired.
  *
- * @returns {{ id?: number, name: string, email: string, role: string, token: string, expiresAt?: number } | null}
+ * @returns {{ id?: number, name: string, email: string, role: string, token: string, expiresAt?: number, rememberMe?: boolean } | null}
  */
 export function getCurrentUser() {
-  const token = localStorage.getItem('pg_auth_token');
-  const idRaw = localStorage.getItem('pg_user_id');
-  const name = localStorage.getItem('pg_user_name');
-  const email = localStorage.getItem('pg_user_email');
-  const role = localStorage.getItem('pg_user_role');
-  const expiresAtRaw = localStorage.getItem('pg_auth_expires_at');
+  const storage = getActiveAuthStorage();
+  if (!storage) return null;
+
+  const token = storage.getItem('pg_auth_token');
+  const idRaw = storage.getItem('pg_user_id');
+  const name = storage.getItem('pg_user_name');
+  const email = storage.getItem('pg_user_email');
+  const role = storage.getItem('pg_user_role');
+  const expiresAtRaw = storage.getItem('pg_auth_expires_at');
+  const rememberRaw = storage.getItem('pg_auth_remember_me');
 
   if (!token || !name || token.startsWith('pg_guest_') || !token.startsWith('pg_sec_')) {
     return null;
@@ -466,7 +543,8 @@ export function getCurrentUser() {
     name,
     email: email || '',
     role: role || 'Participant',
-    expiresAt: expiresAtRaw ? Number(expiresAtRaw) : null
+    expiresAt: expiresAtRaw ? Number(expiresAtRaw) : null,
+    rememberMe: rememberRaw !== null ? rememberRaw === '1' : storage === localStorage
   };
 }
 
@@ -499,14 +577,22 @@ export async function verifyAuthSession() {
     if (response.ok) {
       const data = await response.json();
       if (data?.authenticated && data?.user) {
-        saveAuthSession({ token: user.token, user: data.user, expiresAt: data.expires_at });
-        return { authenticated: true, user: { ...data.user, token: user.token, expiresAt: data.expires_at } };
+        saveAuthSession({
+          token: user.token,
+          user: data.user,
+          expiresAt: data.expires_at,
+          rememberMe: user.rememberMe !== false
+        });
+        return {
+          authenticated: true,
+          user: { ...data.user, token: user.token, expiresAt: data.expires_at, rememberMe: user.rememberMe !== false }
+        };
       }
     }
 
     if (response.status === 401) {
       const errData = await response.json().catch(() => ({}));
-      const detail = errData?.detail || 'Session expired or invalid.';
+      const detail = extractApiError(errData, 'Session expired or invalid.');
       clearLocalAuthSession();
       return {
         authenticated: false,
@@ -526,7 +612,7 @@ export async function verifyAuthSession() {
  * Clears authentication session tokens both on backend and locally.
  */
 export function logoutUser() {
-  const token = localStorage.getItem('pg_auth_token');
+  const token = getAuthToken();
   if (token && token.startsWith('pg_sec_')) {
     fetch(`${API_BASE_URL}/api/auth/logout`, {
       method: 'POST',
@@ -537,6 +623,73 @@ export function logoutUser() {
     }).catch(() => {});
   }
   clearLocalAuthSession();
+}
+
+async function postPublicAuthJson(endpoint, payload, fallbackError) {
+  try {
+    const res = await fetch(`${API_BASE_URL}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        statusCode: res.status,
+        data,
+        error: extractApiError(data, fallbackError)
+      };
+    }
+    return { ok: true, statusCode: res.status, data };
+  } catch {
+    return {
+      ok: false,
+      statusCode: 0,
+      networkError: true,
+      error: 'Unable to reach authentication server. Please verify the backend service is running.'
+    };
+  }
+}
+
+export async function loginUser({ email, password, rememberMe = true }) {
+  return postPublicAuthJson(
+    '/api/auth/login',
+    { email, password, remember_me: Boolean(rememberMe) },
+    'Invalid email or password. Please verify your credentials.'
+  );
+}
+
+export async function registerUser({ name, email, password, role = 'Participant', rememberMe = true }) {
+  return postPublicAuthJson(
+    '/api/auth/register',
+    { name, email, password, role, remember_me: Boolean(rememberMe) },
+    'Unable to register account. Please verify your details.'
+  );
+}
+
+export async function requestPasswordResetOtp({ email }) {
+  return postPublicAuthJson(
+    '/api/auth/forgot-password',
+    { email },
+    'Failed to send OTP. Please try again.'
+  );
+}
+
+export async function verifyPasswordResetOtp({ email, otp }) {
+  return postPublicAuthJson(
+    '/api/auth/verify-otp',
+    { email, otp },
+    'Invalid OTP. Please try again.'
+  );
+}
+
+export async function resetPasswordWithToken({ token, newPassword }) {
+  return postPublicAuthJson(
+    '/api/auth/reset-password',
+    { token, new_password: newPassword },
+    'Failed to reset password. Please try again.'
+  );
 }
 
 /**
@@ -601,11 +754,17 @@ export async function joinRoomRecord({ roomCode, userName }) {
   });
 }
 
-export async function leaveRoomRecord({ roomCode, endRoom = false }) {
+export async function leaveRoomRecord({ roomCode, endRoom = false, participantId = null, clientSessionId = null }) {
   if (!roomCode) return { success: false };
+  const payload = {
+    room_code: roomCode,
+    end_room: Boolean(endRoom)
+  };
+  if (participantId) payload.participant_id = participantId;
+  if (clientSessionId) payload.client_session_id = clientSessionId;
   return authenticatedFetchJson('/api/rooms/leave', {
     method: 'POST',
-    body: JSON.stringify({ room_code: roomCode, end_room: Boolean(endRoom) })
+    body: JSON.stringify(payload)
   });
 }
 
@@ -627,7 +786,6 @@ export const INTERVIEW_ANALYSIS_OPTIONS = [
   { key: 'temporal', label: 'Temporal & Head Pose Analysis', shortLabel: 'Temporal & Head' },
   { key: 'lip', label: 'Lip Movement Analysis', shortLabel: 'Lip Movement' },
   { key: 'screen', label: 'Screen Analysis', shortLabel: 'Screen Analysis' },
-  { key: 'eye', label: 'Eye Calibration & Eye Alerts', shortLabel: 'Eye Analysis' },
   { key: 'voice', label: 'Voice Baseline & Voice Alerts', shortLabel: 'Voice Analysis' }
 ];
 
@@ -648,36 +806,77 @@ export async function fetchRoomParticipants(roomCode) {
   return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/participants`, { method: 'GET' });
 }
 
-export async function updateRoomSecurityPermission(roomCode, targetUserId, canViewSecurity) {
+function normalizeModerationTarget(target) {
+  if (target && typeof target === 'object') {
+    const body = {};
+    if (target.participant_id || target.target_participant_id) {
+      body.target_participant_id = target.target_participant_id || target.participant_id;
+    }
+    if (target.participant_record_id || target.target_record_id) {
+      body.target_record_id = Number(target.target_record_id || target.participant_record_id);
+    }
+    if (target.user_id || target.target_user_id) {
+      body.target_user_id = Number(target.target_user_id || target.user_id);
+    }
+    return body;
+  }
+  return { target_user_id: Number(target) };
+}
+
+export async function updateRoomSecurityPermission(roomCode, target, canViewSecurity) {
   return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/permissions`, {
     method: 'POST',
     body: JSON.stringify({
-      target_user_id: Number(targetUserId),
+      ...normalizeModerationTarget(target),
       can_view_security: Boolean(canViewSecurity)
     })
   });
 }
 
-export async function fetchMyRoomPermissions(roomCode) {
-  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/my-permissions`, { method: 'GET' });
+export async function kickRoomParticipant(roomCode, target) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/kick`, {
+    method: 'POST',
+    body: JSON.stringify(normalizeModerationTarget(target))
+  });
 }
 
-export async function verifyEyeCalibrationStep(payload) {
-  return postAiJson('/api/calibration/eye/step', payload, 8000, 'Eye calibration');
+export async function blockRoomParticipant(roomCode, target) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/block`, {
+    method: 'POST',
+    body: JSON.stringify(normalizeModerationTarget(target))
+  });
 }
 
-export async function monitorEyeCalibration(payload) {
-  return postAiJson('/api/calibration/eye/monitor', payload, 6000, 'Eye monitor');
+export async function unblockRoomParticipant(roomCode, target) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/unblock`, {
+    method: 'POST',
+    body: JSON.stringify(normalizeModerationTarget(target))
+  });
 }
 
-export async function resetEyeCalibration(sessionId, participantId = null) {
-  try {
-    await fetch(`${API_BASE_URL}/api/calibration/eye/reset`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ session_id: sessionId || 'default', participant_id: participantId })
-    });
-  } catch {}
+export async function setActiveAnalysisTarget(roomCode, targetParticipantId = null) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/active-analysis-target`, {
+    method: 'POST',
+    body: JSON.stringify({
+      target_participant_id: targetParticipantId || null
+    })
+  });
+}
+
+export async function fetchActiveAnalysisTarget(roomCode) {
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/active-analysis-target`, {
+    method: 'GET'
+  });
+}
+
+export async function fetchMyRoomPermissions(roomCode, participantId = null, clientSessionId = null) {
+  const qs = new URLSearchParams();
+  if (participantId) qs.set('participant_id', participantId);
+  if (clientSessionId) qs.set('client_session_id', clientSessionId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return authenticatedFetchJson(`/api/rooms/${encodeURIComponent(roomCode)}/my-permissions${suffix}`, {
+    method: 'GET'
+  });
 }
 
 export async function enrollVoiceBaseline(payload) {

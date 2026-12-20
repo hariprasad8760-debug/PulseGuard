@@ -17,6 +17,7 @@ class LoginRequest(BaseModel):
     """User login request payload."""
     email: str = Field(..., description="Registered email address")
     password: str = Field(..., min_length=1, description="Account password")
+    remember_me: bool = Field(default=True, description="Extend session validity to 30 days")
 
 
 class RegisterRequest(BaseModel):
@@ -25,6 +26,7 @@ class RegisterRequest(BaseModel):
     email: str = Field(..., description="Email address")
     password: str = Field(..., min_length=8, description="Account password")
     role: str = Field(default="Examiner / Call Host", description="Platform role")
+    remember_me: bool = Field(default=True, description="Extend session validity to 30 days")
 
 
 class AuthResponse(BaseModel):

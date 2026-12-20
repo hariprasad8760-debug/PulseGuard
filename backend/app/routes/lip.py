@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.permissions import verify_room_security_access
+from app.core.permissions import verify_active_analysis_target, verify_room_security_access
 from app.db.models import User
 from app.routes.auth import get_current_user
 from app.schemas.lip import LipAnalyzeRequest, LipAnalyzeResponse, LipResetRequest
@@ -31,6 +31,7 @@ async def analyze_lip(
     db: Session = Depends(get_db),
 ) -> LipAnalyzeResponse:
     verify_room_security_access(db, current_user, payload.session_id)
+    verify_active_analysis_target(db, payload.session_id, payload.participant_id)
     if not payload.frames:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

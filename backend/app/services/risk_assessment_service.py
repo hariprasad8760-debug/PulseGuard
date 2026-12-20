@@ -1,6 +1,6 @@
 """PulseGuard AI - Unified AI Risk Assessment Engine (Step 6).
 
-Correlates outputs from all 8 detection modules over time without blindly averaging
+Correlates outputs from all 7 detection modules over time without blindly averaging
 incompatible numerical scores, tracking duration and repetition while preventing
 double-counting, single-frame false positives, or penalties for missing models.
 
@@ -11,8 +11,7 @@ Integrated Modules:
 4. Deepfake CNN Detection (`deepfake_cnn`)
 5. Head Rotation Analysis (`head_rotation`)
 6. Lip Movement and Audio Synchronization (`lip_audio_sync`)
-7. Eye Gaze / Screen Attention Tracking (`eye_gaze`)
-8. Temporal Analysis (`temporal_analysis`)
+7. Temporal Analysis (`temporal_analysis`)
 
 Risk Screening Levels:
 - `INCONCLUSIVE`: Insufficient active modules or tracking unavailable.
@@ -33,7 +32,6 @@ MAX_EVENT_HISTORY = 50
 MIN_ANALYTICAL_MODULES = 2
 REPETITION_THRESHOLD = 2
 EXTENDED_BEHAVIOUR_MS = 4500.0
-EXTENDED_LOOK_AWAY_MS = 5000.0
 DEEPFAKE_CNN_CONFIRMED_PROB = 0.68
 DEEPFAKE_SUSTAINED_MS = 2200.0
 EVENT_STALE_CLOSE_MS = 10000.0
@@ -109,7 +107,6 @@ class RiskAssessmentService:
             "lip_audio_mismatch",
             "temporal_photometric_warp",
             "temporal_cnn_instability",
-            "gaze_binocular_divergence",
             "face_tracking_unstable",
         }
 
@@ -179,7 +176,7 @@ class RiskAssessmentService:
             else:
                 ev["severity"] = "info"
         else:
-            # Behavioural attention items (extended look-away / head rotation)
+            # Behavioural attention items (extended head rotation)
             if ev["duration_ms"] >= EXTENDED_BEHAVIOUR_MS or ev["occurrence_count"] >= REPETITION_THRESHOLD:
                 ev["severity"] = "low"
             else:
@@ -201,7 +198,7 @@ class RiskAssessmentService:
             del state["active_events"][cat]
 
     def assess(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Correlate all 8 module outputs into an explainable unified risk assessment."""
+        """Correlate all 7 module outputs into an explainable unified risk assessment."""
         if not self.is_initialized:
             self.initialize()
 
@@ -217,10 +214,9 @@ class RiskAssessmentService:
         df_in = payload.get("deepfake_cnn")
         head_in = payload.get("head_rotation")
         lip_in = payload.get("lip_audio_sync")
-        gaze_in = payload.get("eye_gaze")
         temp_in = payload.get("temporal_analysis")
 
-        # 1. Inspect each of the 8 modules independently without inventing missing metrics
+        # 1. Inspect each of the 7 modules independently without inventing missing metrics
         mod_statuses: Dict[str, Dict[str, Any]] = {}
         normal_obs: List[str] = []
         unavailable_obs: List[str] = []
@@ -353,8 +349,6 @@ class RiskAssessmentService:
             extreme_turns = int(head_in.get("extreme_head_turn_frames", 0))
         elif isinstance(temp_in, dict) and isinstance(temp_in.get("facial_behaviour"), dict) and temp_in["status"] == "success":
             head_state = temp_in["facial_behaviour"].get("head_movement_state")
-        if isinstance(gaze_in, dict) and gaze_in.get("extreme_head_turn_frames"):
-            extreme_turns = max(extreme_turns, int(gaze_in["extreme_head_turn_frames"]))
 
         if head_state and head_state != "Insufficient Data":
             if head_state == "Discontinuous Jump Detected":
@@ -455,71 +449,16 @@ class RiskAssessmentService:
             )
             unavailable_obs.append("Lip-Audio Synchronization: Insufficient or unavailable stream.")
 
-        # --- Module 7: Eye Gaze / Screen Attention Tracking ---
-        if isinstance(gaze_in, dict) and gaze_in.get("status") == "success":
-            gaze_stat = gaze_in.get("gaze_tracking_status", "Normal")
-            gaze_dir = gaze_in.get("current_gaze_direction", "Unknown")
-            away_ms = float(gaze_in.get("look_away_duration_ms") or 0.0)
-            away_pct = gaze_in.get("look_away_percentage")
-            gaze_conf = gaze_in.get("confidence")
-            gaze_ts = gaze_in.get("timestamp_ms")
-
-            if gaze_stat == "Possible Inconsistency":
-                mod_statuses["eye_gaze"] = self._mod_item(
-                    "eye_gaze", "Eye Gaze Tracking", "Inconsistency", True,
-                    "Asymmetric iris divergence observed.", conf=gaze_conf, calibrated=False, ts=gaze_ts
-                )
-                triggered.append({
-                    "category": "gaze_binocular_divergence",
-                    "event_name": "Binocular Gaze Divergence",
-                    "source_module": "Eye Gaze Tracking",
-                    "evidence": "Persistent left/right iris asymmetry on frontal pose",
-                    "reason": "Left and right iris landmarks diverged unusually across open-eye frames.",
-                    "confidence": gaze_conf,
-                    "confidence_calibrated": False,
-                })
-            elif away_ms >= EXTENDED_LOOK_AWAY_MS:
-                mod_statuses["eye_gaze"] = self._mod_item(
-                    "eye_gaze", "Eye Gaze Tracking", "Attention", True,
-                    f"Looked away {away_ms / 1000.0:.1f}s ({away_pct or 0}% of window); currently {gaze_dir}.",
-                    conf=gaze_conf, calibrated=False, ts=gaze_ts
-                )
-                triggered.append({
-                    "category": "extended_look_away",
-                    "event_name": "Extended Looking-Away Period",
-                    "source_module": "Eye Gaze Tracking",
-                    "evidence": f"Look-away duration {away_ms/1000.0:.1f}s ({away_pct or 0}%), latest={gaze_dir}",
-                    "reason": "Candidate looked away from the expected camera/screen area for an extended period (behavioural review indicator, not fraud proof).",
-                    "confidence": gaze_conf,
-                    "confidence_calibrated": False,
-                    "measured_duration_ms": away_ms,
-                })
-            else:
-                mod_statuses["eye_gaze"] = self._mod_item(
-                    "eye_gaze", "Eye Gaze Tracking", "Normal", True,
-                    f"Gaze {gaze_dir} ({away_ms/1000.0:.1f}s away).", conf=gaze_conf, calibrated=False, ts=gaze_ts
-                )
-                normal_obs.append(f"Eye Gaze: {gaze_dir} within normal attention bounds.")
-        else:
-            gaze_unavail = isinstance(gaze_in, dict) and gaze_in.get("status") == "unavailable"
-            mod_statuses["eye_gaze"] = self._mod_item(
-                "eye_gaze", "Eye Gaze Tracking",
-                "Unavailable" if (not isinstance(gaze_in, dict) or gaze_unavail) else "Insufficient Data",
-                False,
-                "Eye/iris tracking unavailable." if (not isinstance(gaze_in, dict) or gaze_unavail) else "Collecting open-eye iris frames."
-            )
-            unavailable_obs.append("Eye Gaze Tracking: Insufficient or unavailable iris data.")
-
-        # --- Module 8: Temporal Analysis (with explicit deduplication) ---
+        # --- Module 7: Temporal Analysis (with explicit deduplication) ---
         if isinstance(temp_in, dict) and temp_in.get("status") == "success":
             t_stat = temp_in.get("temporal_status", "Consistent")
             cont_stat = (temp_in.get("tracking_continuity") or {}).get("status", "Stable")
             raw_incons = temp_in.get("detected_inconsistencies") or []
 
-            # Deduplicate items already owned by lip_audio_sync, eye_gaze, or head_rotation
+            # Deduplicate items already owned by lip_audio_sync or head_rotation
             dedup_incons = [
                 msg for msg in raw_incons
-                if not any(tok in msg.lower() for tok in ("audio-video", "lip", "iris divergence", "head pose"))
+                if not any(tok in msg.lower() for tok in ("audio-video", "lip", "head pose"))
             ]
 
             if dedup_incons:
@@ -592,7 +531,7 @@ class RiskAssessmentService:
             event_history = list(state["event_history"])
 
             # Count analytical modules with usable signals (excluding face_detection baseline)
-            analytical_keys = ("facial_landmarks", "rppg", "deepfake_cnn", "head_rotation", "lip_audio_sync", "eye_gaze", "temporal_analysis")
+            analytical_keys = ("facial_landmarks", "rppg", "deepfake_cnn", "head_rotation", "lip_audio_sync", "temporal_analysis")
             active_analytical = sum(1 for k in analytical_keys if mod_statuses[k]["available"])
 
             strong_escalated = [
@@ -664,7 +603,6 @@ class RiskAssessmentService:
                 head_in=head_in,
                 head_state=head_state,
                 extreme_turns=extreme_turns,
-                gaze_in=gaze_in,
                 lm_jitter=lm_jitter,
                 mod_statuses=mod_statuses,
                 strong_escalated=strong_escalated,
@@ -785,7 +723,6 @@ class RiskAssessmentService:
         head_in: Any,
         head_state: Optional[str],
         extreme_turns: int,
-        gaze_in: Any,
         lm_jitter: Any,
         mod_statuses: Dict[str, Dict[str, Any]],
         strong_escalated: List[Dict[str, Any]],
@@ -834,16 +771,7 @@ class RiskAssessmentService:
         elif extreme_turns > 0:
             score += min(14.0, extreme_turns * 3.5)
 
-        # 6. Eye gaze dispersion
-        if isinstance(gaze_in, dict) and gaze_in.get("status") == "success":
-            look_pct = float(gaze_in.get("look_away_percentage") or 0.0)
-            gaze_status = mod_statuses.get("eye_gaze", {}).get("status")
-            if gaze_status in ("Inconsistency", "Attention"):
-                score += min(14.0, look_pct * 0.25)
-            else:
-                score += min(3.0, look_pct * 0.05)
-
-        # 7. Temporal & behavioural / strong escalated events
+        # 6. Temporal & behavioural / strong escalated events
         temp_status = mod_statuses.get("temporal_analysis", {}).get("status")
         if temp_status == "Inconsistency":
             score += 18.0

@@ -6,7 +6,7 @@ import CallControls from './CallControls';
 import PermissionModal from './PermissionModal';
 import SecurityPanel from './SecurityPanel';
 import SecurityIndicator from './SecurityIndicator';
-import ScreenAnalysisBar from './ScreenAnalysisBar';
+import AccessControlBar from './AccessControlBar';
 import {
   detectFaceFromFrame,
   analyzeRPPGSequence,
@@ -20,26 +20,22 @@ import {
   resetRiskSession,
   analyzeScreenFrame,
   resetScreenSession,
-  monitorEyeCalibration,
-  resetEyeCalibration,
   verifyVoiceSegment,
   resetVoiceBaseline,
   fetchRoomParticipants,
   updateRoomSecurityPermission,
+  kickRoomParticipant,
+  blockRoomParticipant,
+  unblockRoomParticipant,
+  setActiveAnalysisTarget,
   fetchMyRoomPermissions,
+  getCurrentUser,
   ALL_ANALYSIS_KEYS
 } from '../services/api';
 import { getSocket } from '../services/socket';
 import { encodeFloat32PcmToBase64, mergeFloat32Chunks } from '../utils/audioPcm';
 
 const LIP_LANDMARK_IDS = [61, 291, 13, 14, 82, 87, 312, 317, 0, 17, 33, 263];
-const EYE_LANDMARK_IDS = [
-  33, 133, 159, 145, 158, 153,
-  362, 263, 386, 374, 385, 380,
-  468, 469, 470, 471, 472,
-  473, 474, 475, 476, 477,
-  1, 10, 152, 234, 454
-];
 
 function extractLandmarkSubset(landmarks, indices) {
   if (!Array.isArray(landmarks) || landmarks.length === 0) return null;
@@ -50,6 +46,50 @@ function extractLandmarkSubset(landmarks, indices) {
     }
   }
   return Object.keys(subset).length > 0 ? subset : null;
+}
+
+function compactFaceSnapshot(faceRes) {
+  if (!faceRes) return null;
+  const firstFace = faceRes.faces?.[0];
+  return {
+    status: faceRes.status,
+    face_detected: faceRes.face_detected,
+    face_count: faceRes.face_count,
+    faces: firstFace
+      ? [
+          {
+            bounding_box: firstFace.bounding_box || null,
+            landmark_count: firstFace.landmark_count || 0,
+            key_regions: firstFace.key_regions || null
+          }
+        ]
+      : []
+  };
+}
+
+function createEmptyParticipantAnalysis(target) {
+  return {
+    participantId: target.id,
+    participantName: target.name,
+    role: target.role,
+    isHost: Boolean(target.isHost),
+    isLocal: Boolean(target.isLocal),
+    hasVideo: Boolean(target.hasVideo),
+    faceData: null,
+    analysisState: 'inconclusive',
+    lastAnalyzedAt: null,
+    rppgData: null,
+    rppgStatus: 'idle',
+    deepfakeData: null,
+    deepfakeStatus: 'idle',
+    lastDeepfakeAnalyzedAt: null,
+    temporalData: null,
+    temporalStatus: 'idle',
+    lipData: null,
+    lipStatus: 'idle',
+    riskAssessment: null,
+    updatedAt: Date.now()
+  };
 }
 
 /**
@@ -102,13 +142,15 @@ import {
   Sparkles,
   Minimize2,
   Grid,
-  Eye,
   Mic,
   Lock,
   Unlock,
   X,
   UserCheck,
-  Video
+  Video,
+  PhoneOff,
+  Ban,
+  RotateCcw
 } from 'lucide-react';
 
 export default function CallScreen({ roomData, initialStream = null, candidateId = null, onLeaveCall }) {
@@ -127,7 +169,6 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const enableTemporal = !isNormalMode && enabledAnalyses.includes('temporal');
   const enableLip = !isNormalMode && enabledAnalyses.includes('lip');
   const enableScreenAnalysis = !isNormalMode && enabledAnalyses.includes('screen');
-  const enableEyeAnalysis = !isNormalMode && enabledAnalyses.includes('eye');
   const enableVoiceAnalysis = !isNormalMode && enabledAnalyses.includes('voice');
 
   const hasVisionPipeline = enableFaceLiveness || enableDeepfake || enableTemporal || enableLip;
@@ -146,9 +187,17 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     return () => clearInterval(id);
   }, []);
 
-  // Role-based AI Security access control: Host enabled by default; Candidate restricted until Host grants permission
+  // Role-based AI Security & Call Privilege control:
+  // Host ALWAYS holds full authority (Access Privilege toggles, Cut/Block, active candidate selection).
+  // Newly joined candidates default to normal video call ONLY (canViewSecurity=false).
+  // When Host grants AI security privilege ON, the candidate receives AI Security Bar viewing privileges
+  // and becomes eligible for Host-selected AI analysis — WITHOUT gaining Host moderation/permission powers.
+  const currentAuthUser = getCurrentUser();
+  const currentAuthUserId = currentAuthUser?.id || null;
   const [canViewSecurity, setCanViewSecurity] = useState(Boolean(isHost));
+  const hasHostPrivilege = Boolean(isHost);
   const hasSecurityAccess = Boolean((isHost || canViewSecurity) && hasAnyDashboardAI);
+  const canManageParticipants = Boolean(!isNormalMode && isHost);
   const hasSecurityAccessRef = useRef(hasSecurityAccess);
   useEffect(() => {
     hasSecurityAccessRef.current = hasSecurityAccess;
@@ -156,8 +205,10 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const [permissionsModalOpen, setPermissionsModalOpen] = useState(false);
   const [roomParticipants, setRoomParticipants] = useState([]);
   const [loadingParticipants, setLoadingParticipants] = useState(false);
-  const [updatingPermUserId, setUpdatingPermUserId] = useState(null);
+  const [updatingPermKey, setUpdatingPermKey] = useState(null);
+  const [moderatingKey, setModeratingKey] = useState(null);
   const [permFeedback, setPermFeedback] = useState(null);
+  const hasLoadedParticipantsRef = useRef(false);
   
   // Real-time Face Detection & Security Analysis state
   const [faceData, setFaceData] = useState(null);
@@ -169,6 +220,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const [rppgStatus, setRppgStatus] = useState('idle'); // 'idle' | 'collecting' | 'analyzing' | 'available' | 'unavailable' | 'error'
   const rppgBufferRef = useRef([]); // Stores sequence of { frame_base64, timestamp_ms }
   const isRppgAnalyzingRef = useRef(false);
+  const rppgRetryAfterRef = useRef(0);
   const latestFaceBboxRef = useRef(null);
   const isFacePresentRef = useRef(false);
 
@@ -178,6 +230,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const [lastDeepfakeAnalyzedAt, setLastDeepfakeAnalyzedAt] = useState(null);
   const isDeepfakeAnalyzingRef = useRef(false);
   const lastDeepfakeRunRef = useRef(0);
+  const deepfakeRetryAfterRef = useRef(0);
 
   // Temporal & Behavioural Analysis state (Step 5)
   const [temporalData, setTemporalData] = useState(null);
@@ -188,7 +241,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const latestRppgRef = useRef(null);
   const latestDeepfakeRef = useRef(null);
 
-  // Visual-only Lip Movement state (Eye Gaze & Voice Verification are strictly isolated in independent pre-interview & bottom popup monitors)
+  // Visual-only Lip Movement state (Voice Verification is strictly isolated in independent pre-interview & bottom popup monitors)
   const [lipData, setLipData] = useState(null);
   const [lipStatus, setLipStatus] = useState('idle');
   const lipQueueRef = useRef([]);
@@ -208,20 +261,42 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const lastRiskRunRef = useRef(0);
   const lastNotifiedSigRef = useRef({});
 
+  // Single-target candidate-wise AI analysis state (strictly NO round-robin, NO Host self-analysis)
+  const [selectedAnalysisPid, setSelectedAnalysisPid] = useState(null);
+  const [analysisTargetReadyPid, setAnalysisTargetReadyPid] = useState(null);
+  const [remoteSelectedCandidate, setRemoteSelectedCandidate] = useState(null);
+  const [remoteEligibleCandidates, setRemoteEligibleCandidates] = useState([]);
+  const analysisRunTokenRef = useRef(0);
+  const selectedAnalysisPidRef = useRef(null);
+  useEffect(() => {
+    selectedAnalysisPidRef.current = selectedAnalysisPid;
+  }, [selectedAnalysisPid]);
+  const remoteSelectedCandidateRef = useRef(null);
+  useEffect(() => {
+    remoteSelectedCandidateRef.current = remoteSelectedCandidate;
+  }, [remoteSelectedCandidate]);
+  const lastRppgRunRef = useRef(0);
+  const prevEligibleIdsRef = useRef('');
+
   const hiddenVideoRef = useRef(null);
   const remoteTargetVideoRef = useRef(null);
   const hiddenCanvasRef = useRef(null);
   const rppgCanvasRef = useRef(null);
   const isAnalyzingRef = useRef(false);
 
-  // Screen Analysis Selector & Single-Source Analyzer state
+  // Screen Analysis Selector & Multi-Source Analyzer state
   const [selectedScreenSourceId, setSelectedScreenSourceId] = useState(null);
   const [selectedScreenMeta, setSelectedScreenMeta] = useState(null);
   const [screenSelectionStatus, setScreenSelectionStatus] = useState(null);
   const [screenAnalysisPhase, setScreenAnalysisPhase] = useState('idle');
   const [screenAnalysisResult, setScreenAnalysisResult] = useState(null);
+  const [screenAnalysesBySource, setScreenAnalysesBySource] = useState({});
+  const [screenPhasesBySource, setScreenPhasesBySource] = useState({});
   const screenVideoRef = useRef(null);
   const screenCanvasRef = useRef(null);
+  const screenVideoElsRef = useRef({});
+  const screenRrIndexRef = useRef(0);
+  const availableScreenSourcesRef = useRef([]);
   const isScreenAnalyzingRef = useRef(false);
   const screenLoopTokenRef = useRef(0);
   const lastScreenNoticeSigRef = useRef('');
@@ -229,12 +304,9 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   // Choose which screen will be full screen: null (default grid) | 'local' | peerId
   const [focusedPeerId, setFocusedPeerId] = useState(null);
 
-  // Independent Pre-Interview Eye Calibration & Continuous Voice Verification Bottom Popup Alerts
+  // Independent Pre-Interview & Continuous Voice Verification Bottom Popup Alerts
   // Kept strictly isolated from AI Security Bar, Model Status, and Overall Risk Dashboard.
   const [bottomVerificationAlerts, setBottomVerificationAlerts] = useState([]);
-  const calEyeMonitorQueueRef = useRef([]);
-  const isCalEyeMonitoringRef = useRef(false);
-  const lastCalEyeMonitorRef = useRef(0);
   const isVoiceVerifyingRef = useRef(false);
   
   const stageContainerRef = useRef(null);
@@ -244,7 +316,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
 
   const {
     localStream,
-    remotePeers, // Array of { peerId, peerName, stream }
+    localParticipantId,
+    remotePeers, // Array of { peerId, peerName, participantId, userId, email, isHost, canViewSecurity, stream }
     localScreenShares,
     availableScreenSources,
     lastStoppedScreenId,
@@ -264,11 +337,41 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     roomCode,
     userName,
     isHost,
+    clientSessionId: roomData?.clientSessionId || null,
+    forceParticipant: Boolean(roomData?.forceParticipant),
+    initialParticipantId: roomData?.participantId || null,
     initialStream,
     onCallEnded: onLeaveCall
   });
 
-  const participantRosterKey = remotePeers.map((p) => p.peerId).sort().join(',');
+  const participantRosterKey = remotePeers
+    .map((p) => p.participantId || p.peerId)
+    .sort()
+    .join(',');
+
+  // Match a DB roomParticipant record to its live WebRTC peer without confusing same-account tabs
+  const findMatchingPeer = React.useCallback(
+    (participant) => {
+      if (!participant) return null;
+      if (participant.participant_id) {
+        const byPid = remotePeers.find(
+          (rp) => rp.participantId && rp.participantId === participant.participant_id
+        );
+        if (byPid) return byPid;
+      }
+      // Fallback strictly for distinct non-creator accounts when participantId hasn't arrived yet
+      if (
+        participant.user_id &&
+        (!currentAuthUserId || Number(participant.user_id) !== Number(currentAuthUserId))
+      ) {
+        return remotePeers.find(
+          (rp) => !rp.isHost && !rp.participantId && rp.userId && Number(rp.userId) === Number(participant.user_id)
+        ) || null;
+      }
+      return null;
+    },
+    [currentAuthUserId, remotePeers]
+  );
 
   // Keep mic mute status synced for independent Voice Baseline Verification monitor
   useEffect(() => {
@@ -378,38 +481,42 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     };
   }, [enableVoiceAnalysis, isHost, localStream, participantVerificationId, roomCode, userName]);
 
-  // Load room participants & permissions (Host only when AI dashboard modules are active)
+  // Load room participants & permissions (Host ONLY)
   const loadRoomParticipantPermissions = React.useCallback(async () => {
-    if (!isHost || !hasAnyDashboardAI || !roomCode) return;
+    if (!canManageParticipants || !roomCode) return;
     setLoadingParticipants(true);
     const res = await fetchRoomParticipants(roomCode);
     setLoadingParticipants(false);
     if (res?.success && res.data?.participants) {
+      hasLoadedParticipantsRef.current = true;
       setRoomParticipants(res.data.participants);
     }
-  }, [isHost, roomCode]);
+  }, [canManageParticipants, roomCode]);
 
   useEffect(() => {
-    if (!isHost || !hasAnyDashboardAI || !roomCode) return;
+    if (!canManageParticipants || !roomCode) return;
     loadRoomParticipantPermissions();
-  }, [isHost, hasAnyDashboardAI, participantRosterKey, roomCode, loadRoomParticipantPermissions]);
+  }, [canManageParticipants, participantRosterKey, roomCode, loadRoomParticipantPermissions]);
 
-  // Sync Candidate permission state directly with MySQL /my-permissions endpoint after joining
+  // Sync Candidate permission state directly with MySQL /my-permissions endpoint using exact participantId / clientSessionId
   useEffect(() => {
-    if (isHost || !hasAnyDashboardAI || !roomCode) return;
+    if (isHost || isNormalMode || !roomCode) return;
     let active = true;
     const syncMyPerms = async () => {
-      const res = await fetchMyRoomPermissions(roomCode);
+      const res = await fetchMyRoomPermissions(
+        roomCode,
+        localParticipantId || roomData?.participantId || null,
+        roomData?.clientSessionId || null
+      );
       if (!active || !res?.success || !res.data) return;
       // Never auto-grant creator privileges when explicitly joined via Candidate "Join Room"
-      const allowed = !res.data.is_host && Boolean(res.data.can_view_security);
+      const allowed = !res.data.is_host && !res.data.is_blocked && Boolean(res.data.can_view_security);
       setCanViewSecurity(allowed);
       if (allowed) {
         const sock = getSocket();
-        if (sock) sock.emit('request-risk-state', { roomCode });
-        const latest = await getLatestRiskAssessment(roomCode);
-        if (active && latest?.success && latest.data) {
-          setRiskAssessment(latest.data);
+        if (sock) {
+          sock.emit('request-risk-state', { roomCode });
+          sock.emit('request-screen-state', { roomCode });
         }
       }
     };
@@ -418,26 +525,36 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       active = false;
       clearTimeout(t);
     };
-  }, [isHost, callStatus, roomCode]);
+  }, [isHost, isNormalMode, callStatus, roomCode, localParticipantId, roomData?.clientSessionId, roomData?.participantId]);
 
   const handleToggleParticipantPermission = async (participant) => {
-    if (!isHost || !participant || participant.is_host) return;
+    if (!canManageParticipants || !participant || participant.is_host || participant.is_blocked) return;
+    const pid = participant.participant_id;
     const nextGranted = !Boolean(participant.can_view_security);
-    setUpdatingPermUserId(participant.user_id);
+    setUpdatingPermKey(pid);
     setPermFeedback(null);
 
-    const res = await updateRoomSecurityPermission(roomCode, participant.user_id, nextGranted);
-    setUpdatingPermUserId(null);
+    const res = await updateRoomSecurityPermission(
+      roomCode,
+      {
+        participant_id: pid,
+        participant_record_id: participant.participant_record_id,
+        user_id: participant.user_id
+      },
+      nextGranted
+    );
+    setUpdatingPermKey(null);
 
     if (res?.success) {
       setRoomParticipants((prev) =>
-        prev.map((p) => (p.user_id === participant.user_id ? { ...p, can_view_security: nextGranted } : p))
+        prev.map((p) => (p.participant_id === pid ? { ...p, can_view_security: nextGranted } : p))
       );
-      const matchedPeer = remotePeers.find((rp) => rp.userId && Number(rp.userId) === Number(participant.user_id));
+      const matchedPeer = findMatchingPeer(participant);
       const sock = getSocket();
       if (sock) {
         sock.emit('security-permission-sync', {
           roomCode,
+          targetParticipantId: pid,
           targetUserId: participant.user_id,
           targetPeerId: matchedPeer?.peerId || null,
           canViewSecurity: nextGranted
@@ -445,15 +562,84 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       }
       setPermFeedback({
         type: 'success',
-        text: `AI Security access ${nextGranted ? 'granted to' : 'revoked from'} ${participant.display_name}.`
+        text: `AI Security privilege ${nextGranted ? 'enabled for' : 'revoked for'} ${participant.display_name} (${pid}).`
       });
     } else {
       setPermFeedback({
         type: 'error',
-        text: res?.error || 'Unable to update participant permission.'
+        text: res?.error || 'Unable to update participant privilege.'
       });
     }
   };
+
+  const runModerationAction = async (participant, action) => {
+    if (!canManageParticipants || !participant || participant.is_host) return;
+    const pid = participant.participant_id;
+
+    setModeratingKey(pid);
+    setPermFeedback(null);
+
+    const apiFn =
+      action === 'block'
+        ? blockRoomParticipant
+        : action === 'unblock'
+        ? unblockRoomParticipant
+        : kickRoomParticipant;
+
+    const res = await apiFn(roomCode, {
+      participant_id: pid,
+      participant_record_id: participant.participant_record_id,
+      user_id: participant.user_id
+    });
+    setModeratingKey(null);
+
+    if (res?.success) {
+      setRoomParticipants((prev) =>
+        prev.map((p) => {
+          if (p.participant_id !== pid) return p;
+          if (action === 'block') {
+            return { ...p, is_active: false, is_blocked: true, can_view_security: false };
+          }
+          if (action === 'unblock') {
+            return { ...p, is_blocked: false };
+          }
+          return { ...p, is_active: false, can_view_security: false };
+        })
+      );
+
+      const matchedPeer = findMatchingPeer(participant);
+      const sock = getSocket();
+      if (sock) {
+        sock.emit('moderate-participant', {
+          roomCode,
+          targetParticipantId: pid,
+          targetUserId: participant.user_id,
+          targetPeerId: matchedPeer?.peerId || null,
+          action
+        });
+      }
+
+      const verb =
+        action === 'block'
+          ? `removed from call and blocked from room ${roomCode}`
+          : action === 'unblock'
+          ? `unblocked for room ${roomCode}`
+          : `cut from the active call`;
+      setPermFeedback({
+        type: 'success',
+        text: `${participant.display_name} (${pid}) ${verb}.`
+      });
+    } else {
+      setPermFeedback({
+        type: 'error',
+        text: res?.error || `Unable to ${action} participant.`
+      });
+    }
+  };
+
+  const handleKickParticipant = (participant) => runModerationAction(participant, 'kick');
+  const handleBlockParticipant = (participant) => runModerationAction(participant, 'block');
+  const handleUnblockParticipant = (participant) => runModerationAction(participant, 'unblock');
 
   // Push a non-disruptive risk change toast notification (deduplicated per participant & transition, ONLY when permitted)
   const pushRiskNotification = (assessment, sourceLabel = null) => {
@@ -529,16 +715,15 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         setCanViewSecurity(true);
         socket.emit('request-risk-state', { roomCode });
         socket.emit('request-screen-state', { roomCode });
-        getLatestRiskAssessment(roomCode).then((latest) => {
-          if (latest?.success && latest.data) {
-            setRiskAssessment(latest.data);
-          }
-        });
       } else {
         hasSecurityAccessRef.current = false;
-        // Immediate lockdown: close dashboard & clear all cached security data from memory
+        // Immediate lockdown: close dashboard, modals & clear all cached security data from memory
         setCanViewSecurity(false);
         setSecurityPanelOpen(false);
+        setPermissionsModalOpen(false);
+        setRoomParticipants([]);
+        setRemoteSelectedCandidate(null);
+        setRemoteEligibleCandidates([]);
         setRiskAssessment(null);
         setPeerRiskMap({});
         setRiskNotifications([]);
@@ -552,6 +737,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         setLipData(null);
         setLipStatus('idle');
         setScreenAnalysisResult(null);
+        setScreenAnalysesBySource({});
+        setScreenPhasesBySource({});
         latestRppgRef.current = null;
         latestDeepfakeRef.current = null;
         latestTemporalRef.current = null;
@@ -560,17 +747,81 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       }
     };
 
-    const handlePeerLeft = ({ disconnectedId }) => {
-      if (!disconnectedId) return;
-      setPeerRiskMap((prev) => {
-        const copy = { ...prev };
-        delete copy[disconnectedId];
-        return copy;
-      });
+    const handleActiveTargetUpdated = (payload) => {
+      if (isHost || !hasSecurityAccessRef.current || !payload) return;
+      if (!payload.activeParticipantId) {
+        setRemoteSelectedCandidate(null);
+        setFaceData(null);
+        setRppgData(null);
+        setRppgStatus('idle');
+        setDeepfakeData(null);
+        setDeepfakeStatus('idle');
+        setTemporalData(null);
+        setTemporalStatus('idle');
+        setLipData(null);
+        setLipStatus('idle');
+        setRiskAssessment(null);
+        setAnalysisState('inconclusive');
+        setLastAnalyzedAt(null);
+      }
+    };
+
+    const applyTelemetrySnapshot = (telemetry) => {
+      if (isHost || !hasSecurityAccessRef.current || !telemetry) return;
+      if (telemetry.selectedAnalysisCandidate !== undefined) {
+        setRemoteSelectedCandidate(telemetry.selectedAnalysisCandidate || null);
+      }
+      if (Array.isArray(telemetry.eligibleCandidates)) {
+        setRemoteEligibleCandidates(telemetry.eligibleCandidates);
+      }
+      if (telemetry.faceData !== undefined) setFaceData(telemetry.faceData);
+      if (telemetry.analysisState) setAnalysisState(telemetry.analysisState);
+      if (telemetry.lastAnalyzedAt !== undefined) setLastAnalyzedAt(telemetry.lastAnalyzedAt);
+      if (telemetry.rppgData !== undefined) setRppgData(telemetry.rppgData);
+      if (telemetry.rppgStatus) setRppgStatus(telemetry.rppgStatus);
+      if (telemetry.deepfakeData !== undefined) setDeepfakeData(telemetry.deepfakeData);
+      if (telemetry.deepfakeStatus) setDeepfakeStatus(telemetry.deepfakeStatus);
+      if (telemetry.lastDeepfakeAnalyzedAt !== undefined) {
+        setLastDeepfakeAnalyzedAt(telemetry.lastDeepfakeAnalyzedAt);
+      }
+      if (telemetry.temporalData !== undefined) setTemporalData(telemetry.temporalData);
+      if (telemetry.temporalStatus) setTemporalStatus(telemetry.temporalStatus);
+      if (telemetry.lipData !== undefined) setLipData(telemetry.lipData);
+      if (telemetry.lipStatus) setLipStatus(telemetry.lipStatus);
+      if (telemetry.riskAssessment !== undefined) setRiskAssessment(telemetry.riskAssessment);
+      if (telemetry.screenAnalysisResult !== undefined) {
+        setScreenAnalysisResult(telemetry.screenAnalysisResult);
+      }
+      if (telemetry.screenAnalysisPhase) {
+        setScreenAnalysisPhase(telemetry.screenAnalysisPhase);
+      }
+      if (telemetry.screenAnalysesBySource && typeof telemetry.screenAnalysesBySource === 'object') {
+        setScreenAnalysesBySource(telemetry.screenAnalysesBySource);
+      }
+      if (telemetry.screenPhasesBySource && typeof telemetry.screenPhasesBySource === 'object') {
+        setScreenPhasesBySource(telemetry.screenPhasesBySource);
+      }
+    };
+
+    const handlePeerLeft = ({ disconnectedId, participantId }) => {
+      if (disconnectedId) {
+        setPeerRiskMap((prev) => {
+          const copy = { ...prev };
+          delete copy[disconnectedId];
+          if (participantId) delete copy[participantId];
+          return copy;
+        });
+      }
+      if (!isHost && participantId && remoteSelectedCandidateRef.current?.participant_id === participantId) {
+        setRemoteSelectedCandidate(null);
+      }
     };
 
     socket.on('risk-assessment-updated', handlePeerRiskUpdate);
     socket.on('room-risk-snapshot', handleRoomSnapshot);
+    socket.on('security-telemetry-updated', applyTelemetrySnapshot);
+    socket.on('room-telemetry-snapshot', applyTelemetrySnapshot);
+    socket.on('active-analysis-target-updated', handleActiveTargetUpdated);
     socket.on('user-left', handlePeerLeft);
     socket.emit('request-risk-state', { roomCode });
 
@@ -660,21 +911,87 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         else if (payload.statusLabel === 'SCREEN SHARING STOPPED') setScreenAnalysisPhase('stopped');
       }
       if (payload.activityState) {
-        setScreenAnalysisResult({
+        const normalized = {
           status: 'success',
+          source_id: payload.sourceId,
+          source_label: payload.label || payload.sourceId,
+          owner_name: payload.ownerName || 'Participant',
+          display_surface: payload.displaySurface || null,
+          analysis_status_label: payload.statusLabel || 'ANALYSIS ACTIVE',
           activity_state: payload.activityState,
           visual_content_profile: payload.visualContentProfile,
-          unexpected_change_detected: payload.unexpectedChangeDetected
-        });
+          unexpected_change_detected: payload.unexpectedChangeDetected,
+          application_switch_detected: payload.applicationSwitchDetected,
+          external_overlay_or_split_detected: payload.externalOverlayDetected,
+          frame_change_score: payload.frameChangeScore ?? null,
+          edge_density_score: payload.edgeDensityScore ?? null,
+          switch_count_in_window: payload.switchCountInWindow ?? 0,
+          resolution: payload.resolution || null,
+          observations: Array.isArray(payload.observations) ? payload.observations : [],
+          timestamp_ms: payload.timestampMs || Date.now()
+        };
+        if (payload.sourceId) {
+          setScreenAnalysesBySource((prev) => ({ ...prev, [payload.sourceId]: normalized }));
+          setScreenPhasesBySource((prev) => ({
+            ...prev,
+            [payload.sourceId]:
+              payload.statusLabel === 'ANALYSIS ACTIVE'
+                ? 'active'
+                : payload.statusLabel === 'SCREEN UNAVAILABLE'
+                ? 'unavailable'
+                : payload.statusLabel === 'SCREEN SHARING STOPPED'
+                ? 'stopped'
+                : 'analyzing'
+          }));
+        }
+        if (!selectedScreenSourceId || selectedScreenSourceId === payload.sourceId) {
+          setScreenAnalysisResult(normalized);
+        }
       }
     };
 
-    const handleScreenSnapshot = ({ selectedScreenAnalysis }) => {
+    const handleScreenSnapshot = ({ selectedScreenAnalysis, screenAnalysisResults }) => {
       if (selectedScreenAnalysis) {
         applyRemoteScreenSelection(selectedScreenAnalysis, false);
         if (selectedScreenAnalysis.statusLabel === 'ANALYSIS ACTIVE') {
           setScreenAnalysisPhase('active');
         }
+      }
+      if (Array.isArray(screenAnalysisResults) && screenAnalysisResults.length > 0) {
+        const nextResults = {};
+        const nextPhases = {};
+        screenAnalysisResults.forEach((rec) => {
+          if (!rec?.sourceId) return;
+          nextResults[rec.sourceId] = {
+            status: 'success',
+            source_id: rec.sourceId,
+            source_label: rec.label || rec.sourceId,
+            owner_name: rec.ownerName || 'Participant',
+            display_surface: rec.displaySurface || null,
+            analysis_status_label: rec.statusLabel || 'ANALYSIS ACTIVE',
+            activity_state: rec.activityState,
+            visual_content_profile: rec.visualContentProfile,
+            unexpected_change_detected: rec.unexpectedChangeDetected,
+            application_switch_detected: rec.applicationSwitchDetected,
+            external_overlay_or_split_detected: rec.externalOverlayDetected,
+            frame_change_score: rec.frameChangeScore ?? null,
+            edge_density_score: rec.edgeDensityScore ?? null,
+            switch_count_in_window: rec.switchCountInWindow ?? 0,
+            resolution: rec.resolution || null,
+            observations: Array.isArray(rec.observations) ? rec.observations : [],
+            timestamp_ms: rec.timestampMs || Date.now()
+          };
+          nextPhases[rec.sourceId] =
+            rec.statusLabel === 'ANALYSIS ACTIVE'
+              ? 'active'
+              : rec.statusLabel === 'SCREEN UNAVAILABLE'
+              ? 'unavailable'
+              : rec.statusLabel === 'SCREEN SHARING STOPPED'
+              ? 'stopped'
+              : 'analyzing';
+        });
+        setScreenAnalysesBySource(nextResults);
+        setScreenPhasesBySource(nextPhases);
       }
     };
 
@@ -683,22 +1000,14 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       const alertKey = `${payload.senderId || 'local'}:${payload.alertType}`;
       if (payload.clear) {
         setBottomVerificationAlerts((prev) =>
-          prev.filter(
-            (item) =>
-              item.alertKey !== alertKey &&
-              !(payload.alertType === 'eye_look_away' && item.alertType === 'eye_status')
-          )
+          prev.filter((item) => item.alertKey !== alertKey)
         );
         return;
       }
       if (!payload.message) return;
       const alertId = `${alertKey}-${payload.timestampMs || Date.now()}`;
       setBottomVerificationAlerts((prev) => {
-        const filtered = prev.filter(
-          (item) =>
-            item.alertKey !== alertKey &&
-            !(payload.alertType === 'eye_look_away' && item.alertType === 'eye_status')
-        );
+        const filtered = prev.filter((item) => item.alertKey !== alertKey);
         return [
           ...filtered,
           {
@@ -713,7 +1022,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       });
       setTimeout(() => {
         setBottomVerificationAlerts((prev) => prev.filter((item) => item.id !== alertId));
-      }, payload.alertType === 'eye_look_away' ? 14000 : 8000);
+      }, 8000);
     };
 
     socket.on('screen-analysis-selected', handleScreenSelected);
@@ -726,6 +1035,9 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     return () => {
       socket.off('risk-assessment-updated', handlePeerRiskUpdate);
       socket.off('room-risk-snapshot', handleRoomSnapshot);
+      socket.off('security-telemetry-updated', applyTelemetrySnapshot);
+      socket.off('room-telemetry-snapshot', applyTelemetrySnapshot);
+      socket.off('active-analysis-target-updated', handleActiveTargetUpdated);
       socket.off('user-left', handlePeerLeft);
       socket.off('screen-analysis-selected', handleScreenSelected);
       socket.off('screen-analysis-status-updated', handleScreenStatusUpdated);
@@ -733,11 +1045,252 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       socket.off('verification-alert', handleVerificationAlert);
       socket.off('security-permission-updated', handleSecurityPermissionUpdated);
     };
-  }, [hasSecurityAccess, isHost, roomCode]);
+  }, [hasAnyDashboardAI, hasSecurityAccess, isHost, roomCode]);
 
-  // Host (Interviewer) authoritative selection of which shared screen source to analyze
+  // Keep participant access & block list synced whenever moderation/joins happen
+  useEffect(() => {
+    if (!canManageParticipants || !roomCode) return;
+    const sock = getSocket();
+    if (!sock) return;
+    const handleRosterRefresh = () => {
+      loadRoomParticipantPermissions();
+    };
+    sock.on('participants-roster-updated', handleRosterRefresh);
+    sock.on('user-joined', handleRosterRefresh);
+    sock.on('user-left', handleRosterRefresh);
+    return () => {
+      sock.off('participants-roster-updated', handleRosterRefresh);
+      sock.off('user-joined', handleRosterRefresh);
+      sock.off('user-left', handleRosterRefresh);
+    };
+  }, [canManageParticipants, loadRoomParticipantPermissions, roomCode]);
+
+  // Build list of eligible candidates (joined, active, non-blocked, AND granted AI security permission)
+  const eligibleCandidates = React.useMemo(() => {
+    if (!isHost) return remoteEligibleCandidates;
+    return roomParticipants
+      .filter((p) => !p.is_host && p.is_active && !p.is_blocked && p.can_view_security)
+      .map((p) => {
+        const matchedPeer = findMatchingPeer(p);
+        const hasLiveVideo = Boolean(
+          matchedPeer?.stream &&
+            matchedPeer.stream.getVideoTracks().some((t) => t.readyState === 'live')
+        );
+        return {
+          ...p,
+          peerId: matchedPeer?.peerId || null,
+          hasLiveVideo,
+          stream: matchedPeer?.stream || null
+        };
+      });
+  }, [findMatchingPeer, isHost, remoteEligibleCandidates, roomParticipants]);
+
+  const activeCandidateTarget = React.useMemo(() => {
+    if (!isHost) return remoteSelectedCandidate;
+    if (!selectedAnalysisPid) return null;
+    return eligibleCandidates.find((c) => c.participant_id === selectedAnalysisPid) || null;
+  }, [eligibleCandidates, isHost, remoteSelectedCandidate, selectedAnalysisPid]);
+
+  const clearActiveAnalysisState = React.useCallback(() => {
+    rppgBufferRef.current = [];
+    lipQueueRef.current = [];
+    temporalObsQueueRef.current = [];
+    latestFaceDataRef.current = null;
+    latestFaceBboxRef.current = null;
+    isFacePresentRef.current = false;
+    latestRppgRef.current = null;
+    latestDeepfakeRef.current = null;
+    latestLipRef.current = null;
+    latestTemporalRef.current = null;
+    lastUiFaceSyncRef.current = 0;
+    lastDeepfakeRunRef.current = 0;
+    lastLipRunRef.current = 0;
+    lastTemporalRunRef.current = 0;
+    lastRiskRunRef.current = 0;
+    lastRppgRunRef.current = 0;
+    deepfakeRetryAfterRef.current = 0;
+    rppgRetryAfterRef.current = 0;
+    isAnalyzingRef.current = false;
+    isRppgAnalyzingRef.current = false;
+    isDeepfakeAnalyzingRef.current = false;
+    isLipAnalyzingRef.current = false;
+    isTemporalAnalyzingRef.current = false;
+    isRiskAssessingRef.current = false;
+
+    setFaceData(null);
+    setAnalysisState('inconclusive');
+    setLastAnalyzedAt(null);
+    setRppgData(null);
+    setRppgStatus('idle');
+    setDeepfakeData(null);
+    setDeepfakeStatus('idle');
+    setLastDeepfakeAnalyzedAt(null);
+    setTemporalData(null);
+    setTemporalStatus('idle');
+    setLipData(null);
+    setLipStatus('idle');
+    setRiskAssessment(null);
+    if (remoteTargetVideoRef.current) {
+      try {
+        remoteTargetVideoRef.current.srcObject = null;
+      } catch {}
+    }
+  }, []);
+
+  const handleSelectAnalysisCandidate = React.useCallback(
+    async (nextPid) => {
+      if (!isHost) return;
+      const cleanedPid = nextPid || null;
+      const prevPid = selectedAnalysisPidRef.current;
+      const switchToken = ++analysisRunTokenRef.current;
+
+      clearActiveAnalysisState();
+      setSelectedAnalysisPid(cleanedPid);
+      setAnalysisTargetReadyPid(null);
+
+      if (prevPid && prevPid !== cleanedPid) {
+        resetTemporalSession(roomCode, prevPid);
+        resetLipSession(roomCode, prevPid);
+        resetRiskSession(roomCode, prevPid);
+      }
+
+      const res = await setActiveAnalysisTarget(roomCode, cleanedPid);
+      if (switchToken !== analysisRunTokenRef.current) return;
+
+      const sock = getSocket();
+      if (res?.success) {
+        setAnalysisTargetReadyPid(cleanedPid);
+        if (sock) {
+          sock.emit('active-analysis-target-select', {
+            roomCode,
+            targetParticipantId: cleanedPid
+          });
+        }
+      } else {
+        setSelectedAnalysisPid(null);
+        setAnalysisTargetReadyPid(null);
+        if (res?.error) {
+          setPermFeedback({ type: 'error', text: res.error });
+        }
+        if (sock) {
+          sock.emit('active-analysis-target-select', {
+            roomCode,
+            targetParticipantId: null
+          });
+        }
+      }
+    },
+    [clearActiveAnalysisState, isHost, roomCode]
+  );
+
+  // When the currently selected candidate disconnects, is cut, is blocked, or loses permission:
+  // immediately stop their analysis and auto-select another eligible candidate if available.
+  useEffect(() => {
+    if (!isHost || !hasLoadedParticipantsRef.current) return;
+    const eligibleKey = eligibleCandidates.map((c) => c.participant_id).sort().join(',');
+    prevEligibleIdsRef.current = eligibleKey;
+
+    if (!selectedAnalysisPid) return;
+    const stillEligible = eligibleCandidates.some((c) => c.participant_id === selectedAnalysisPid);
+    if (!stillEligible) {
+      const nextCandidate = eligibleCandidates[0]?.participant_id || null;
+      handleSelectAnalysisCandidate(nextCandidate);
+    }
+  }, [eligibleCandidates, handleSelectAnalysisCandidate, isHost, selectedAnalysisPid]);
+
+  // Host streams compact live AI telemetry for the SINGLE active selected candidate to permitted viewers
+  useEffect(() => {
+    if (!isHost || !hasAnyDashboardAI || !roomCode) return;
+    const timerId = setTimeout(() => {
+      const sock = getSocket();
+      if (!sock) return;
+      const firstFace = faceData?.faces?.[0];
+      const compactFaceData = faceData
+        ? {
+            status: faceData.status,
+            face_detected: faceData.face_detected,
+            face_count: faceData.face_count,
+            faces: firstFace
+              ? [
+                  {
+                    bounding_box: firstFace.bounding_box || null,
+                    landmark_count: firstFace.landmark_count || 0,
+                    key_regions: firstFace.key_regions || null
+                  }
+                ]
+              : []
+          }
+        : null;
+      const sanitizedSelected = activeCandidateTarget
+        ? {
+            participant_id: activeCandidateTarget.participant_id,
+            display_name: activeCandidateTarget.display_name,
+            email: activeCandidateTarget.email || null,
+            user_id: activeCandidateTarget.user_id,
+            hasLiveVideo: Boolean(activeCandidateTarget.hasLiveVideo)
+          }
+        : null;
+      const sanitizedEligible = eligibleCandidates.map((c) => ({
+        participant_id: c.participant_id,
+        display_name: c.display_name,
+        email: c.email || null,
+        user_id: c.user_id,
+        hasLiveVideo: Boolean(c.hasLiveVideo)
+      }));
+      sock.emit('security-telemetry-update', {
+        roomCode,
+        telemetry: {
+          selectedAnalysisCandidate: sanitizedSelected,
+          eligibleCandidates: sanitizedEligible,
+          faceData: compactFaceData,
+          analysisState,
+          lastAnalyzedAt,
+          rppgData,
+          rppgStatus,
+          deepfakeData,
+          deepfakeStatus,
+          lastDeepfakeAnalyzedAt,
+          temporalData,
+          temporalStatus,
+          lipData,
+          lipStatus,
+          riskAssessment,
+          screenAnalysisResult,
+          screenAnalysisPhase,
+          screenAnalysesBySource,
+          screenPhasesBySource
+        }
+      });
+    }, 350);
+    return () => clearTimeout(timerId);
+  }, [
+    activeCandidateTarget,
+    analysisState,
+    deepfakeData,
+    deepfakeStatus,
+    eligibleCandidates,
+    faceData,
+    hasAnyDashboardAI,
+    isHost,
+    lastAnalyzedAt,
+    lastDeepfakeAnalyzedAt,
+    lipData,
+    lipStatus,
+    riskAssessment,
+    roomCode,
+    rppgData,
+    rppgStatus,
+    screenAnalysesBySource,
+    screenAnalysisPhase,
+    screenAnalysisResult,
+    screenPhasesBySource,
+    temporalData,
+    temporalStatus
+  ]);
+
+  // Host (or Privileged Candidate) selection of shared screen source to analyze
   const handleSelectScreenSource = (sourceId) => {
-    if (!isHost) return;
+    if (!hasHostPrivilege) return;
     screenLoopTokenRef.current += 1;
     if (selectedScreenSourceId && selectedScreenSourceId !== sourceId) {
       resetScreenSession(roomCode, selectedScreenSourceId);
@@ -772,75 +1325,74 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     }
   };
 
-  // Controlled Single-Source AI Screen Analysis Loop (runs strictly for ONLY selectedScreenSourceId on Host/Interviewer)
-  const selectedLiveScreen =
-    availableScreenSources.find((s) => s.sourceId === selectedScreenSourceId) || null;
-
+  // Keep latest shared-screen list synced for round-robin multi-screen analysis
   useEffect(() => {
-    const videoEl = screenVideoRef.current;
+    availableScreenSourcesRef.current = availableScreenSources;
+    const liveIds = new Set(availableScreenSources.map((s) => s.sourceId));
 
-    if (!enableScreenAnalysis || !isHost || !selectedScreenSourceId) {
-      screenLoopTokenRef.current += 1;
-      isScreenAnalyzingRef.current = false;
-      if (videoEl) videoEl.srcObject = null;
-      return;
-    }
-
-    const activeStream = selectedLiveScreen?.stream || null;
-    const videoTrack = activeStream?.getVideoTracks?.()?.[0] || null;
-
-    if (!activeStream || !videoTrack || videoTrack.readyState !== 'live') {
-      screenLoopTokenRef.current += 1;
-      isScreenAnalyzingRef.current = false;
-      if (videoEl) videoEl.srcObject = null;
-
-      if (lastStoppedScreenId === selectedScreenSourceId || screenSelectionStatus === 'SCREEN SHARING STOPPED') {
-        setScreenSelectionStatus('SCREEN SHARING STOPPED');
-        setScreenAnalysisPhase('stopped');
-        setScreenAnalysisResult(null);
-      } else {
-        setScreenSelectionStatus('SCREEN UNAVAILABLE');
-        setScreenAnalysisPhase('unavailable');
-        setScreenAnalysisResult(null);
-        const sock = getSocket();
-        if (sock) {
-          sock.emit('screen-analysis-status', {
-            roomCode,
-            sourceId: selectedScreenSourceId,
-            statusLabel: 'SCREEN UNAVAILABLE'
-          });
-        }
+    // Attach hidden <video> elements for every live shared screen
+    availableScreenSources.forEach((src) => {
+      const track = src.stream?.getVideoTracks?.()?.[0];
+      if (!track || track.readyState !== 'live') return;
+      let vid = screenVideoElsRef.current[src.sourceId];
+      if (!vid) {
+        vid = document.createElement('video');
+        vid.autoplay = true;
+        vid.playsInline = true;
+        vid.muted = true;
+        screenVideoElsRef.current[src.sourceId] = vid;
       }
+      if (vid.srcObject !== src.stream) {
+        vid.srcObject = src.stream;
+        vid.play().catch(() => {});
+      }
+    });
+
+    // Clean up stopped shared screens
+    Object.keys(screenVideoElsRef.current).forEach((sid) => {
+      if (!liveIds.has(sid)) {
+        try {
+          screenVideoElsRef.current[sid].srcObject = null;
+        } catch {}
+        delete screenVideoElsRef.current[sid];
+      }
+    });
+    if (availableScreenSources.length > 0 && !selectedScreenSourceId) {
+      setSelectedScreenSourceId(availableScreenSources[0].sourceId);
+      setSelectedScreenMeta({ ...availableScreenSources[0], statusLabel: 'SCREEN SELECTED', active: true });
+      setScreenSelectionStatus('SCREEN SELECTED');
+    }
+  }, [availableScreenSources, selectedScreenSourceId]);
+
+  // Multi-Source AI Screen Analysis Loop (analyzes ALL active shared screens round-robin)
+  useEffect(() => {
+    const shouldRunAllScreens =
+      enableScreenAnalysis &&
+      (isHost || (canViewSecurity && !remotePeers.some((p) => p.isHost)));
+    if (!shouldRunAllScreens) {
+      screenLoopTokenRef.current += 1;
+      isScreenAnalyzingRef.current = false;
       return;
     }
 
     const loopToken = ++screenLoopTokenRef.current;
-    if (videoEl && videoEl.srcObject !== activeStream) {
-      videoEl.srcObject = activeStream;
-      videoEl.play().catch(() => {});
-    }
 
-    const handleTrackEnded = () => {
-      if (loopToken !== screenLoopTokenRef.current) return;
-      screenLoopTokenRef.current += 1;
-      isScreenAnalyzingRef.current = false;
-      if (videoEl) videoEl.srcObject = null;
-      setScreenSelectionStatus('SCREEN SHARING STOPPED');
-      setScreenAnalysisPhase('stopped');
-      setScreenAnalysisResult(null);
-    };
-    videoTrack.addEventListener('ended', handleTrackEnded);
+    const runMultiScreenCycle = async () => {
+      if (loopToken !== screenLoopTokenRef.current || isScreenAnalyzingRef.current) return;
+      const liveSources = (availableScreenSourcesRef.current || []).filter((s) => {
+        const track = s.stream?.getVideoTracks?.()?.[0];
+        return Boolean(track && track.readyState === 'live');
+      });
+      if (liveSources.length === 0) return;
 
-    const runScreenCycle = async () => {
-      if (loopToken !== screenLoopTokenRef.current) return;
-      if (isScreenAnalyzingRef.current) return;
-      if (!screenVideoRef.current || !screenCanvasRef.current) return;
-      if (screenVideoRef.current.readyState < 2 || videoTrack.readyState !== 'live') return;
-
-      const vid = screenVideoRef.current;
+      const idx = screenRrIndexRef.current % liveSources.length;
+      screenRrIndexRef.current += 1;
+      const src = liveSources[idx];
+      const vid = screenVideoElsRef.current[src.sourceId];
       const cvs = screenCanvasRef.current;
+      if (!vid || !cvs || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) return;
       const ctx = cvs.getContext('2d');
-      if (!ctx || vid.videoWidth === 0 || vid.videoHeight === 0) return;
+      if (!ctx) return;
 
       cvs.width = 480;
       cvs.height = 270;
@@ -848,247 +1400,222 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       const frameBase64 = cvs.toDataURL('image/jpeg', 0.65);
 
       isScreenAnalyzingRef.current = true;
-      setScreenAnalysisPhase((prev) => (prev === 'idle' ? 'analyzing' : prev));
+      setScreenPhasesBySource((prev) => ({
+        ...prev,
+        [src.sourceId]: prev[src.sourceId] === 'active' ? 'active' : 'analyzing'
+      }));
+      if (!selectedScreenSourceId || selectedScreenSourceId === src.sourceId) {
+        setScreenAnalysisPhase((prev) => (prev === 'idle' ? 'analyzing' : prev));
+      }
 
       try {
         const res = await analyzeScreenFrame({
           session_id: roomCode,
-          source_id: selectedLiveScreen.sourceId,
-          source_label: selectedLiveScreen.label,
-          display_surface: selectedLiveScreen.displaySurface,
+          source_id: src.sourceId,
+          source_label: src.label,
+          display_surface: src.displaySurface,
           frame_base64: frameBase64,
           timestamp_ms: Date.now()
         });
-
         if (loopToken !== screenLoopTokenRef.current) return;
 
         if (res.success && res.data) {
-          setScreenAnalysisResult(res.data);
+          const enriched = {
+            ...res.data,
+            owner_name: src.isLocal ? `${userName || 'You'} (You)` : (src.ownerName || 'Participant'),
+            display_surface: src.displaySurface || null
+          };
           const nextPhase =
             res.data.analysis_status_label === 'ANALYSIS ACTIVE'
               ? 'active'
               : res.data.analysis_status_label === 'SCREEN UNAVAILABLE'
               ? 'unavailable'
               : 'analyzing';
-          setScreenAnalysisPhase(nextPhase);
+
+          setScreenAnalysesBySource((prev) => ({ ...prev, [src.sourceId]: enriched }));
+          setScreenPhasesBySource((prev) => ({ ...prev, [src.sourceId]: nextPhase }));
+
+          if (!selectedScreenSourceId || selectedScreenSourceId === src.sourceId) {
+            setScreenAnalysisResult(enriched);
+            setScreenAnalysisPhase(nextPhase);
+          }
 
           const sock = getSocket();
           if (sock) {
             sock.emit('screen-analysis-status', {
               roomCode,
-              sourceId: selectedLiveScreen.sourceId,
+              sourceId: src.sourceId,
+              sourceLabel: src.label,
               statusLabel: res.data.analysis_status_label,
               activityState: res.data.activity_state,
               visualContentProfile: res.data.visual_content_profile,
-              unexpectedChangeDetected: res.data.unexpected_change_detected
+              unexpectedChangeDetected: res.data.unexpected_change_detected,
+              applicationSwitchDetected: res.data.application_switch_detected,
+              externalOverlayDetected: res.data.external_overlay_or_split_detected,
+              frameChangeScore: res.data.frame_change_score,
+              edgeDensityScore: res.data.edge_density_score,
+              switchCountInWindow: res.data.switch_count_in_window,
+              resolution: res.data.resolution,
+              observations: res.data.observations,
+              timestampMs: res.data.timestamp_ms
             });
           }
         } else {
-          setScreenAnalysisPhase('unavailable');
+          setScreenPhasesBySource((prev) => ({ ...prev, [src.sourceId]: 'unavailable' }));
         }
       } catch (err) {
         if (loopToken === screenLoopTokenRef.current) {
-          console.warn('Screen analysis cycle error:', err);
-          setScreenAnalysisPhase('unavailable');
+          console.warn('Multi-screen analysis cycle error:', err);
+          setScreenPhasesBySource((prev) => ({ ...prev, [src.sourceId]: 'unavailable' }));
         }
       } finally {
         isScreenAnalyzingRef.current = false;
       }
     };
 
-    const initialTimer = setTimeout(runScreenCycle, 450);
-    const intervalId = setInterval(runScreenCycle, 1800);
+    const initialTimer = setTimeout(runMultiScreenCycle, 500);
+    const intervalId = setInterval(runMultiScreenCycle, 1800);
 
     return () => {
       screenLoopTokenRef.current += 1;
       clearTimeout(initialTimer);
       clearInterval(intervalId);
-      videoTrack.removeEventListener('ended', handleTrackEnded);
       isScreenAnalyzingRef.current = false;
-      if (videoEl) videoEl.srcObject = null;
     };
-  }, [enableScreenAnalysis, isHost, lastStoppedScreenId, roomCode, selectedLiveScreen, selectedScreenSourceId, screenSelectionStatus]);
+  }, [canViewSecurity, enableScreenAnalysis, isHost, remotePeers, roomCode, selectedScreenSourceId, userName]);
 
-  // Reset Step 5/6 buffers cleanly when participants join/leave or room changes
+  // Single-Target Candidate-Wise Active AI Analysis Loop
+  // Runs ONLY for the one Host-selected permitted candidate after backend confirmation.
+  // Never analyzes unselected candidates, unpermitted candidates, or the Host's own camera.
   useEffect(() => {
-    temporalObsQueueRef.current = [];
-    lipQueueRef.current = [];
-    lastTemporalRunRef.current = 0;
-    lastLipRunRef.current = 0;
-    lastRiskRunRef.current = 0;
-    lastNotifiedSigRef.current = {};
-    setTemporalData(null);
-    setTemporalStatus('idle');
-    setLipData(null);
-    setLipStatus('idle');
-    setRiskAssessment(null);
-    setRiskNotifications([]);
-    latestLipRef.current = null;
-    latestTemporalRef.current = null;
-    if (isHost) {
-      resetTemporalSession(roomCode, userName || 'local');
-      resetLipSession(roomCode, userName || 'local');
-      resetRiskSession(roomCode, userName || 'local');
-    }
-  }, [isHost, participantRosterKey, roomCode, userName]);
-
-  // Host-Only AI Security Pipeline (monitors primary remote Candidate video if present, else Host solo local stream)
-  const activeRemoteCandidate = isHost
-    ? (remotePeers.find(
-        (p) => !p.isHost && p.stream && p.stream.getVideoTracks().some((t) => t.readyState === 'live')
-      ) || null)
-    : null;
-  const hostAnalysisStream = activeRemoteCandidate?.stream || (!isCameraOff ? localStream : null);
-  const analysisTargetPid = activeRemoteCandidate
-    ? (activeRemoteCandidate.peerId || activeRemoteCandidate.peerName || 'candidate')
-    : (userName || 'local');
-  const analysisTargetName = activeRemoteCandidate
-    ? (activeRemoteCandidate.peerName || 'Candidate')
-    : (userName || 'Host');
-  const analysisTargetRole = activeRemoteCandidate ? 'candidate' : 'interviewer';
-  const usingRemoteSource = Boolean(activeRemoteCandidate);
-
-  useEffect(() => {
-    if (!isHost || !hasVisionPipeline || !hostAnalysisStream) {
-      if (isHost) {
-        setFaceData(null);
-        setAnalysisState('inconclusive');
-        rppgBufferRef.current = [];
-        setRppgStatus('idle');
-        setDeepfakeData(null);
-        setDeepfakeStatus('idle');
-        setLastDeepfakeAnalyzedAt(null);
-        latestRppgRef.current = null;
-        latestDeepfakeRef.current = null;
-        temporalObsQueueRef.current = [];
-        lipQueueRef.current = [];
-        setTemporalData(null);
-        setTemporalStatus('idle');
-        setLipData(null);
-        setLipStatus('idle');
-        latestLipRef.current = null;
-        latestTemporalRef.current = null;
-        latestFaceDataRef.current = null;
-        setRiskAssessment(null);
-        isFacePresentRef.current = false;
-        latestFaceBboxRef.current = null;
-      }
-      return;
+    if (
+      !isHost ||
+      !hasVisionPipeline ||
+      !selectedAnalysisPid ||
+      analysisTargetReadyPid !== selectedAnalysisPid ||
+      !activeCandidateTarget?.stream
+    ) {
+      return undefined;
     }
 
-    const activeVideoEl = usingRemoteSource ? remoteTargetVideoRef.current : hiddenVideoRef.current;
-    if (activeVideoEl && activeVideoEl.srcObject !== hostAnalysisStream) {
-      activeVideoEl.srcObject = hostAnalysisStream;
-      activeVideoEl.play().catch(() => {});
+    const activePid = selectedAnalysisPid;
+    const activeName = activeCandidateTarget.display_name || 'Candidate';
+    const activePeerId = activeCandidateTarget.peerId || activePid;
+    const activeStream = activeCandidateTarget.stream;
+    const runToken = analysisRunTokenRef.current;
+
+    const video = remoteTargetVideoRef.current;
+    if (video) {
+      video.srcObject = activeStream;
+      video.play().catch(() => {});
     }
 
-    if (lastRiskRunRef.current === 0) {
-      lastRiskRunRef.current = Date.now() - 2500;
-    }
+    const isStale = () => runToken !== analysisRunTokenRef.current;
 
-    // 1. Controlled Face & Landmark Tracking loop (~350ms cadence)
     const faceIntervalId = setInterval(async () => {
-      if (isAnalyzingRef.current) return;
-      const video = usingRemoteSource ? remoteTargetVideoRef.current : hiddenVideoRef.current;
+      if (isStale() || isAnalyzingRef.current) return;
       const canvas = hiddenCanvasRef.current;
-      if (!video || !canvas || video.readyState < 2) return;
+      const vid = remoteTargetVideoRef.current;
+      if (!canvas || !vid || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
+        return;
+      }
 
       try {
         const ctx = canvas.getContext('2d');
-        if (!ctx || video.videoWidth === 0 || video.videoHeight === 0) return;
+        if (!ctx) return;
 
-        // Downscaled 320x240 frame for face tracking
         canvas.width = 320;
         canvas.height = 240;
-        ctx.drawImage(video, 0, 0, 320, 240);
-
+        ctx.drawImage(vid, 0, 0, 320, 240);
         const frameBase64 = canvas.toDataURL('image/jpeg', 0.7);
         const captureTs = Date.now();
 
         isAnalyzingRef.current = true;
-        if (captureTs - lastUiFaceSyncRef.current >= 1000 && analysisState === 'inconclusive') {
-          setAnalysisState('analyzing');
-        }
-
-        const response = await detectFaceFromFrame(frameBase64, roomCode);
+        const response = await detectFaceFromFrame(frameBase64, roomCode, activePid);
+        if (isStale()) return;
 
         if (response.success && response.data) {
           const hasFace = Boolean(response.data.face_detected);
-          isFacePresentRef.current = hasFace;
           latestFaceDataRef.current = response.data;
+          isFacePresentRef.current = hasFace;
           const primaryFace = hasFace ? response.data.faces?.[0] : null;
           const primaryBbox = primaryFace?.bounding_box || null;
           const landmarks = primaryFace?.landmarks || null;
-
-          // Throttle heavy faceData React UI state updates to ~1.0s to keep video rendering silky-smooth
-          if (captureTs - lastUiFaceSyncRef.current >= 950) {
-            lastUiFaceSyncRef.current = captureTs;
-            setFaceData(response.data);
-            setLastAnalyzedAt(captureTs);
-            setAnalysisState(hasFace ? 'available' : 'inconclusive');
-          }
+          const compactFace = compactFaceSnapshot(response.data);
 
           if (hasFace && primaryBbox) {
             latestFaceBboxRef.current = primaryBbox;
+          } else {
+            latestFaceBboxRef.current = null;
+          }
 
-            // Dispatch EfficientNet-B4 Deepfake CNN inference every ~2.4s (when enabled)
-            if (enableDeepfake && !isDeepfakeAnalyzingRef.current && captureTs - lastDeepfakeRunRef.current >= 2400) {
+          setFaceData(compactFace);
+          setLastAnalyzedAt(captureTs);
+          setAnalysisState(hasFace ? 'available' : 'inconclusive');
+          lastUiFaceSyncRef.current = captureTs;
+
+          // Deepfake CNN (EfficientNet-B4) for ONLY this selected candidate
+          if (hasFace && primaryBbox) {
+            if (
+              enableDeepfake &&
+              !isDeepfakeAnalyzingRef.current &&
+              captureTs >= deepfakeRetryAfterRef.current &&
+              captureTs - lastDeepfakeRunRef.current >= 2800
+            ) {
               isDeepfakeAnalyzingRef.current = true;
               lastDeepfakeRunRef.current = captureTs;
               setDeepfakeStatus('analyzing');
 
-              analyzeDeepfakeFrame(frameBase64, primaryBbox, roomCode)
+              analyzeDeepfakeFrame(frameBase64, primaryBbox, roomCode, activePid)
                 .then((dfRes) => {
+                  if (isStale()) return;
                   if (dfRes.success && dfRes.data) {
-                    setDeepfakeData(dfRes.data);
+                    deepfakeRetryAfterRef.current = 0;
+                    const dfStatus =
+                      dfRes.data.status === 'success'
+                        ? dfRes.data.prediction === 'Inconclusive'
+                          ? 'inconclusive'
+                          : 'available'
+                        : dfRes.data.status === 'insufficient_data'
+                        ? 'inconclusive'
+                        : 'unavailable';
                     latestDeepfakeRef.current = dfRes.data;
+                    setDeepfakeData(dfRes.data);
                     setLastDeepfakeAnalyzedAt(dfRes.data.analyzed_at_ms || Date.now());
-                    if (dfRes.data.status === 'success') {
-                      setDeepfakeStatus(
-                        dfRes.data.prediction === 'Inconclusive' ? 'inconclusive' : 'available'
-                      );
-                    } else if (dfRes.data.status === 'insufficient_data') {
-                      setDeepfakeStatus('inconclusive');
-                    } else {
-                      setDeepfakeStatus('unavailable');
+                    setDeepfakeStatus(dfStatus);
+                  } else if (dfRes.statusCode !== 409 && dfRes.statusCode !== 403) {
+                    if (dfRes.unavailable || dfRes.statusCode === 503) {
+                      deepfakeRetryAfterRef.current = Date.now() + 15000;
                     }
-                  } else {
                     setDeepfakeStatus('unavailable');
                   }
                 })
-                .catch((err) => {
-                  console.warn('Deepfake CNN analysis error:', err);
-                  setDeepfakeStatus('unavailable');
+                .catch(() => {
+                  if (!isStale()) setDeepfakeStatus('unavailable');
                 })
                 .finally(() => {
-                  isDeepfakeAnalyzingRef.current = false;
+                  if (!isStale()) isDeepfakeAnalyzingRef.current = false;
                 });
             }
-          } else if (!hasFace) {
-            latestFaceBboxRef.current = null;
+          } else {
             setDeepfakeStatus('inconclusive');
           }
 
-          // Queue compact visual Lip observations & dispatch every ~1.6s (when enabled)
+          // Lip Movement for ONLY this selected candidate
           if (enableLip) {
             const lipSubset = hasFace ? extractLandmarkSubset(landmarks, LIP_LANDMARK_IDS) : null;
+            const q = lipQueueRef.current;
+            q.push({ timestamp_ms: captureTs, face_detected: hasFace, lip_landmarks: lipSubset });
+            if (q.length > 24) q.shift();
 
-            lipQueueRef.current.push({
-              timestamp_ms: captureTs,
-              face_detected: hasFace,
-              lip_landmarks: lipSubset
-            });
-            if (lipQueueRef.current.length > 24) lipQueueRef.current.shift();
-
-            if (!isLipAnalyzingRef.current && captureTs - lastLipRunRef.current >= 1600) {
-              const lipBatch = lipQueueRef.current.splice(0, lipQueueRef.current.length);
+            if (!isLipAnalyzingRef.current && captureTs - lastLipRunRef.current >= 1800) {
+              const lipBatch = q.splice(0, q.length);
               if (lipBatch.length > 0) {
                 isLipAnalyzingRef.current = true;
                 lastLipRunRef.current = captureTs;
-
                 analyzeLipSequence({
                   session_id: roomCode,
-                  participant_id: analysisTargetPid,
+                  participant_id: activePid,
                   append_to_session: true,
                   frames: lipBatch,
                   audio_samples: [],
@@ -1096,96 +1623,93 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
                   audio_muted: false
                 })
                   .then((lipRes) => {
+                    if (isStale()) return;
                     if (lipRes.success && lipRes.data) {
-                      setLipData(lipRes.data);
                       latestLipRef.current = lipRes.data;
+                      setLipData(lipRes.data);
                       setLipStatus(lipRes.data.status);
-                    } else {
+                    } else if (lipRes.statusCode !== 409 && lipRes.statusCode !== 403) {
                       setLipStatus('unavailable');
                     }
                   })
-                  .catch(() => setLipStatus('unavailable'))
+                  .catch(() => {
+                    if (!isStale()) setLipStatus('unavailable');
+                  })
                   .finally(() => {
-                    isLipAnalyzingRef.current = false;
+                    if (!isStale()) isLipAnalyzingRef.current = false;
                   });
               }
             }
           }
 
-          // Queue & dispatch Temporal & Behavioural Analysis (when enabled)
+          // Temporal & Behavioural Analysis for ONLY this selected candidate
           if (enableTemporal) {
             const lumaStats = sampleRegionLuminance(ctx, 320, 240, primaryBbox);
-            const lastTempTs = temporalObsQueueRef.current.length
-              ? temporalObsQueueRef.current[temporalObsQueueRef.current.length - 1].timestamp_ms
-              : 0;
-            if (captureTs - lastTempTs >= 700) {
-              temporalObsQueueRef.current.push({
+            const tq = temporalObsQueueRef.current;
+            const lastTs = tq.length ? tq[tq.length - 1].timestamp_ms : 0;
+            if (captureTs - lastTs >= 600) {
+              tq.push({
                 timestamp_ms: captureTs,
                 face_detected: hasFace,
                 bounding_box: primaryBbox,
-                landmarks: landmarks,
+                landmarks,
                 frame_luma: lumaStats.frameLuma,
                 face_luma: lumaStats.faceLuma,
                 rppg_result: enableFaceLiveness ? latestRppgRef.current : null,
                 deepfake_result: enableDeepfake ? latestDeepfakeRef.current : null
               });
-              if (temporalObsQueueRef.current.length > 12) {
-                temporalObsQueueRef.current.shift();
-              }
+              if (tq.length > 12) tq.shift();
             }
 
             if (!isTemporalAnalyzingRef.current && captureTs - lastTemporalRunRef.current >= 2400) {
-              const batch = temporalObsQueueRef.current.splice(0, temporalObsQueueRef.current.length);
+              const batch = tq.splice(0, tq.length);
               if (batch.length > 0) {
                 isTemporalAnalyzingRef.current = true;
                 lastTemporalRunRef.current = captureTs;
-                setTemporalStatus((prev) => (prev === 'idle' ? 'insufficient_data' : 'analyzing'));
-
                 analyzeTemporalSequence({
                   session_id: roomCode,
-                  participant_id: analysisTargetPid,
+                  participant_id: activePid,
                   append_to_session: true,
                   frames: batch,
                   latest_rppg: enableFaceLiveness ? latestRppgRef.current : null,
                   latest_deepfake: enableDeepfake ? latestDeepfakeRef.current : null,
-                  latest_lip: enableLip ? latestLipRef.current : null,
-                  latest_gaze: null
+                  latest_lip: enableLip ? latestLipRef.current : null
                 })
                   .then((tempRes) => {
+                    if (isStale()) return;
                     if (tempRes.success && tempRes.data) {
-                      setTemporalData(tempRes.data);
+                      const tStatus =
+                        tempRes.data.status === 'insufficient_data' ? 'insufficient_data' : 'available';
                       latestTemporalRef.current = tempRes.data;
-                      setTemporalStatus(
-                        tempRes.data.status === 'insufficient_data' ? 'insufficient_data' : 'available'
-                      );
-                    } else {
+                      setTemporalData(tempRes.data);
+                      setTemporalStatus(tStatus);
+                    } else if (tempRes.statusCode !== 409 && tempRes.statusCode !== 403) {
                       setTemporalStatus('unavailable');
                     }
                   })
-                  .catch((err) => {
-                    console.warn('Temporal analysis error:', err);
-                    setTemporalStatus('unavailable');
+                  .catch(() => {
+                    if (!isStale()) setTemporalStatus('unavailable');
                   })
                   .finally(() => {
-                    isTemporalAnalyzingRef.current = false;
+                    if (!isStale()) isTemporalAnalyzingRef.current = false;
                   });
               }
             }
           }
 
-          // Dispatch Unified AI Risk Assessment (once every 5 seconds / 5000ms, Host-only across enabled modules)
-          if (!isRiskAssessingRef.current && captureTs - lastRiskRunRef.current >= 5000) {
+          // Unified AI Risk Assessment for ONLY this selected candidate
+          if (!isRiskAssessingRef.current && captureTs - lastRiskRunRef.current >= 4000) {
             isRiskAssessingRef.current = true;
             lastRiskRunRef.current = captureTs;
-            const curFace = enableFaceLiveness ? (latestFaceDataRef.current || response.data) : null;
+            const curFace = enableFaceLiveness ? latestFaceDataRef.current : null;
             const curPrimary = curFace?.faces?.[0] || null;
             const curTemp = enableTemporal ? latestTemporalRef.current : null;
 
             assessRiskState({
               session_id: roomCode,
-              participant_id: analysisTargetPid,
-              participant_name: analysisTargetName,
-              role: analysisTargetRole,
+              participant_id: activePid,
+              participant_name: activeName,
+              role: 'candidate',
               timestamp_ms: captureTs,
               face_detection: curFace,
               facial_landmarks: curPrimary ? { landmark_count: curPrimary.landmark_count || 0 } : null,
@@ -1198,141 +1722,128 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
                   }
                 : null,
               lip_audio_sync: enableLip ? latestLipRef.current : null,
-              eye_gaze: null,
               temporal_analysis: curTemp
             })
               .then((riskRes) => {
+                if (isStale()) return;
                 if (riskRes.success && riskRes.data) {
                   setRiskAssessment(riskRes.data);
                   const sock = getSocket();
                   if (sock) {
                     sock.emit('risk-assessment-update', {
                       roomCode,
-                      assessment: { ...riskRes.data, peer_id: analysisTargetPid }
+                      assessment: { ...riskRes.data, peer_id: activePeerId }
                     });
                   }
                   if (riskRes.data.risk_changed) {
-                    pushRiskNotification(
-                      riskRes.data,
-                      analysisTargetRole === 'interviewer' ? `${analysisTargetName} (Host)` : analysisTargetName
-                    );
+                    pushRiskNotification(riskRes.data, `${activeName} (${activePid})`);
                   }
                 }
               })
-              .catch((err) => console.warn('Unified risk assessment error:', err))
+              .catch((err) => {
+                if (!isStale()) console.warn('Unified risk assessment error:', err);
+              })
               .finally(() => {
-                isRiskAssessingRef.current = false;
+                if (!isStale()) isRiskAssessingRef.current = false;
               });
           }
-        } else {
+        } else if (response.statusCode === 403) {
+          loadRoomParticipantPermissions();
+        } else if (response.statusCode !== 409) {
           setAnalysisState('unavailable');
-          isFacePresentRef.current = false;
           setDeepfakeStatus('unavailable');
           setTemporalStatus('unavailable');
           setLipStatus('unavailable');
         }
       } catch (err) {
-        console.warn('Face detection frame capture error:', err);
-        setAnalysisState('unavailable');
-        isFacePresentRef.current = false;
+        if (!isStale()) {
+          console.warn('Single-target face detection error:', err);
+          setAnalysisState('unavailable');
+        }
       } finally {
-        isAnalyzingRef.current = false;
+        if (!isStale()) isAnalyzingRef.current = false;
       }
-    }, 350);
+    }, 550);
 
-    // 2. High-Frequency rPPG Collector loop (every 100ms = 10 FPS, ONLY when face_liveness enabled)
+    // 2. Single-target rPPG pulse collector for ONLY this selected candidate
     const rppgIntervalId = enableFaceLiveness
       ? setInterval(() => {
-      if (!isFacePresentRef.current) {
-        if (rppgBufferRef.current.length > 0 && !isRppgAnalyzingRef.current) {
-          if (rppgStatus !== 'idle' && rppgStatus !== 'collecting') {
-            setRppgStatus('collecting');
+          if (isStale()) return;
+          const rppgCanvas = rppgCanvasRef.current;
+          const bbox = latestFaceBboxRef.current;
+          const vid = remoteTargetVideoRef.current;
+          if (!rppgCanvas || !bbox || !vid || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
+            return;
           }
-        }
-        return;
-      }
+          const rppgCtx = rppgCanvas.getContext('2d');
+          if (!rppgCtx) return;
 
-      const video = usingRemoteSource ? remoteTargetVideoRef.current : hiddenVideoRef.current;
-      const rppgCanvas = rppgCanvasRef.current;
-      if (!video || !rppgCanvas || video.readyState < 2) return;
-      if (video.videoWidth === 0 || video.videoHeight === 0) return;
+          const vw = vid.videoWidth;
+          const vh = vid.videoHeight;
+          rppgCanvas.width = 64;
+          rppgCanvas.height = 64;
 
-      const rppgCtx = rppgCanvas.getContext('2d');
-      if (!rppgCtx) return;
+          const padW = bbox.width * 0.1;
+          const padH = bbox.height * 0.1;
+          const sx = Math.max(0, (bbox.x - padW) * vw);
+          const sy = Math.max(0, (bbox.y - padH) * vh);
+          const sw = Math.min(vw - sx, (bbox.width + padW * 2) * vw);
+          const sh = Math.min(vh - sy, (bbox.height + padH * 2) * vh);
+          rppgCtx.drawImage(vid, sx, sy, sw, sh, 0, 0, 64, 64);
 
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      const bbox = latestFaceBboxRef.current;
-
-      rppgCanvas.width = 64;
-      rppgCanvas.height = 64;
-
-      if (bbox && bbox.width > 0 && bbox.height > 0) {
-        const padW = bbox.width * 0.1;
-        const padH = bbox.height * 0.1;
-        const sx = Math.max(0, (bbox.x - padW) * vw);
-        const sy = Math.max(0, (bbox.y - padH) * vh);
-        const sw = Math.min(vw - sx, (bbox.width + padW * 2) * vw);
-        const sh = Math.min(vh - sy, (bbox.height + padH * 2) * vh);
-
-        rppgCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 64, 64);
-      } else {
-        const minDim = Math.min(vw, vh);
-        const sx = (vw - minDim) / 2;
-        const sy = (vh - minDim) / 2;
-        rppgCtx.drawImage(video, sx, sy, minDim, minDim, 0, 0, 64, 64);
-      }
-
-      const frameBase64 = rppgCanvas.toDataURL('image/jpeg', 0.7);
-      const captureTs = Date.now();
-
-      rppgBufferRef.current.push({
-        frame_base64: frameBase64,
-        timestamp_ms: captureTs
-      });
-
-      if (rppgBufferRef.current.length > 24) {
-        rppgBufferRef.current.shift();
-      }
-
-      if (rppgBufferRef.current.length < 18) {
-        if (!isRppgAnalyzingRef.current && rppgStatus !== 'collecting') {
-          setRppgStatus('collecting');
-        }
-      } else if (!isRppgAnalyzingRef.current) {
-        isRppgAnalyzingRef.current = true;
-        setRppgStatus('analyzing');
-
-        const sequenceSnapshot = [...rppgBufferRef.current];
-
-        analyzeRPPGSequence(sequenceSnapshot, 10.0, roomCode)
-          .then((rppgRes) => {
-            if (rppgRes.success && rppgRes.data) {
-              setRppgData(rppgRes.data);
-              latestRppgRef.current = { ...rppgRes.data, analyzed_at_ms: Date.now() };
-              if (rppgRes.data.status === 'insufficient_data') {
-                setRppgStatus('collecting');
-              } else if (rppgRes.data.signal_available) {
-                setRppgStatus('available');
-              } else {
-                setRppgStatus('unavailable');
-              }
-            } else {
-              setRppgStatus('error');
-            }
-          })
-          .catch((err) => {
-            console.warn('rPPG sequence analysis error:', err);
-            setRppgStatus('error');
-          })
-          .finally(() => {
-            isRppgAnalyzingRef.current = false;
-            if (rppgBufferRef.current.length > 8) {
-              rppgBufferRef.current = rppgBufferRef.current.slice(-8);
-            }
+          const buf = rppgBufferRef.current;
+          buf.push({
+            frame_base64: rppgCanvas.toDataURL('image/jpeg', 0.7),
+            timestamp_ms: Date.now()
           });
-      }
-    }, 100)
+          if (buf.length > 24) buf.shift();
+
+          if (
+            isRppgAnalyzingRef.current ||
+            Date.now() < rppgRetryAfterRef.current ||
+            buf.length < 18 ||
+            Date.now() - lastRppgRunRef.current < 3200
+          ) {
+            return;
+          }
+
+          const snapshot = [...buf];
+          isRppgAnalyzingRef.current = true;
+          lastRppgRunRef.current = Date.now();
+          setRppgStatus('analyzing');
+
+          analyzeRPPGSequence(snapshot, 6.5, roomCode, activePid)
+            .then((rppgRes) => {
+              if (isStale()) return;
+              if (rppgRes.success && rppgRes.data) {
+                rppgRetryAfterRef.current = 0;
+                const statusVal =
+                  rppgRes.data.status === 'insufficient_data'
+                    ? 'collecting'
+                    : rppgRes.data.signal_available
+                    ? 'available'
+                    : 'unavailable';
+                latestRppgRef.current = { ...rppgRes.data, analyzed_at_ms: Date.now() };
+                setRppgData(rppgRes.data);
+                setRppgStatus(statusVal);
+              } else if (rppgRes.statusCode !== 409 && rppgRes.statusCode !== 403) {
+                const errStatus = rppgRes.unavailable || rppgRes.statusCode === 503 ? 'unavailable' : 'error';
+                if (errStatus === 'unavailable') rppgRetryAfterRef.current = Date.now() + 15000;
+                setRppgStatus(errStatus);
+              }
+            })
+            .catch(() => {
+              if (!isStale()) setRppgStatus('error');
+            })
+            .finally(() => {
+              if (!isStale()) {
+                isRppgAnalyzingRef.current = false;
+                if (rppgBufferRef.current.length > 8) {
+                  rppgBufferRef.current = rppgBufferRef.current.slice(-8);
+                }
+              }
+            });
+        }, 160)
       : null;
 
     return () => {
@@ -1344,150 +1855,25 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       isTemporalAnalyzingRef.current = false;
       isLipAnalyzingRef.current = false;
       isRiskAssessingRef.current = false;
-      resetTemporalSession(roomCode, analysisTargetPid);
-      resetLipSession(roomCode, analysisTargetPid);
-      resetRiskSession(roomCode, analysisTargetPid);
     };
   }, [
-    isHost,
-    hasVisionPipeline,
-    enableFaceLiveness,
+    activeCandidateTarget,
+    analysisTargetReadyPid,
     enableDeepfake,
-    enableTemporal,
+    enableFaceLiveness,
     enableLip,
-    hostAnalysisStream,
-    usingRemoteSource,
-    analysisTargetPid,
-    analysisTargetName,
-    analysisTargetRole,
-    isCameraOff,
-    localStream,
-    roomCode
+    enableTemporal,
+    hasVisionPipeline,
+    isHost,
+    loadRoomParticipantPermissions,
+    roomCode,
+    selectedAnalysisPid
   ]);
 
-  // Fast Independent Candidate Eye Monitoring Loop (strictly separate from AI Security Bar & RBAC)
-  useEffect(() => {
-    if (isHost || !enableEyeAnalysis || !localStream || isCameraOff || !roomCode) return undefined;
-
-    const videoEl = hiddenVideoRef.current;
-    if (videoEl && videoEl.srcObject !== localStream) {
-      videoEl.srcObject = localStream;
-      videoEl.play().catch(() => {});
-    }
-
-    calEyeMonitorQueueRef.current = [];
-    isCalEyeMonitoringRef.current = false;
-    lastCalEyeMonitorRef.current = 0;
-
-    const eyeIntervalId = setInterval(() => {
-      const vid = hiddenVideoRef.current;
-      const cvs = hiddenCanvasRef.current;
-      if (!vid || !cvs || vid.readyState < 2 || vid.videoWidth === 0) return;
-
-      const ctx = cvs.getContext('2d');
-      if (!ctx) return;
-      cvs.width = 256;
-      cvs.height = 192;
-      ctx.drawImage(vid, 0, 0, 256, 192);
-      const frameBase64 = cvs.toDataURL('image/jpeg', 0.68);
-      const captureTs = Date.now();
-
-      calEyeMonitorQueueRef.current.push({
-        timestamp_ms: captureTs,
-        frame_base64: frameBase64
-      });
-      if (calEyeMonitorQueueRef.current.length > 8) {
-        calEyeMonitorQueueRef.current.shift();
-      }
-
-      if (
-        !isCalEyeMonitoringRef.current &&
-        calEyeMonitorQueueRef.current.length >= 2 &&
-        captureTs - lastCalEyeMonitorRef.current >= 600
-      ) {
-        const calBatch = calEyeMonitorQueueRef.current.splice(0, calEyeMonitorQueueRef.current.length);
-        isCalEyeMonitoringRef.current = true;
-        lastCalEyeMonitorRef.current = captureTs;
-
-        monitorEyeCalibration({
-          session_id: roomCode,
-          participant_id: participantVerificationId,
-          candidate_name: userName,
-          include_name_in_alert: Boolean(userName && userName.trim()),
-          mirrored: true,
-          look_away_threshold_ms: 2000.0,
-          alert_cooldown_ms: 10000.0,
-          frames: calBatch
-        })
-          .then((calRes) => {
-            if (!calRes.success || !calRes.data) return;
-            const d = calRes.data;
-            const sock = getSocket();
-
-            if (d.status === 'unreliable' && d.verification_status) {
-              setBottomVerificationAlerts((prev) => {
-                const others = prev.filter((item) => item.alertType !== 'eye_status' && item.alertType !== 'eye_look_away');
-                return [
-                  ...others,
-                  {
-                    id: 'eye-status-local',
-                    alertKey: 'local:eye_status',
-                    alertType: 'eye_status',
-                    severity: 'info',
-                    message: `Eye Detection: ${d.verification_status}`,
-                    timestampMs: Date.now()
-                  }
-                ].slice(-2);
-              });
-            } else if (d.status === 'normal' || d.status === 'looking_away') {
-              setBottomVerificationAlerts((prev) => prev.filter((item) => item.alertType !== 'eye_status'));
-            }
-
-            if (d.alert_cleared) {
-              setBottomVerificationAlerts((prev) =>
-                prev.filter((item) => item.alertType !== 'eye_look_away' && item.alertType !== 'eye_status')
-              );
-            }
-
-            if (!sock) return;
-            if (d.should_alert && d.alert_message) {
-              sock.emit('verification-alert', {
-                roomCode,
-                alertType: 'eye_look_away',
-                directionKey: d.direction_key,
-                severity: 'warning',
-                message: d.alert_message,
-                participantName: userName,
-                timestampMs: Date.now()
-              });
-            } else if (d.alert_cleared) {
-              sock.emit('verification-alert', {
-                roomCode,
-                alertType: 'eye_look_away',
-                clear: true,
-                participantName: userName,
-                timestampMs: Date.now()
-              });
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            isCalEyeMonitoringRef.current = false;
-          });
-      }
-    }, 300);
-
-    return () => {
-      clearInterval(eyeIntervalId);
-      isCalEyeMonitoringRef.current = false;
-    };
-  }, [enableEyeAnalysis, isHost, localStream, isCameraOff, participantCount, participantVerificationId, roomCode, userName]);
-
-  // Clear temporary eye calibration and voice baseline strictly when CallScreen unmounts (call ends)
+  // Clear temporary voice baseline strictly when CallScreen unmounts (call ends)
   useEffect(() => {
     return () => {
       if (!isHost && roomCode) {
-        resetEyeCalibration(roomCode, participantVerificationId);
         resetVoiceBaseline(roomCode, participantVerificationId);
       }
     };
@@ -1568,6 +1954,21 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     [isCameraOff, isHost, isMuted, localStream, userName]
   );
 
+  const sharedScreenTiles = React.useMemo(() => {
+    return availableScreenSources.map((src) => ({
+      id: `share:${src.sourceId}`,
+      sourceId: src.sourceId,
+      stream: src.stream,
+      name: `${src.label} · ${src.isLocal ? 'You' : (src.ownerName || 'Participant')}`,
+      isLocal: false, // Never mirror shared screen text
+      isHost: false,
+      isMuted: false,
+      isCameraOff: false,
+      isScreenShare: true,
+      statusLabel: 'Shared Screen'
+    }));
+  }, [availableScreenSources]);
+
   const remoteScreens = React.useMemo(() => {
     const entries = remotePeers.map((peer) => ({
       id: peer.peerId,
@@ -1580,8 +1981,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       statusLabel: peer.isHost ? 'Host' : 'Candidate'
     }));
     entries.sort((a, b) => (a.isHost === b.isHost ? 0 : a.isHost ? -1 : 1));
-    return entries;
-  }, [remotePeers]);
+    return [...sharedScreenTiles, ...entries];
+  }, [remotePeers, sharedScreenTiles]);
 
   const galleryScreens = React.useMemo(
     () => [...remoteScreens, localScreen],
@@ -1596,12 +1997,20 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     return 'grid-cols-2 grid-rows-3 sm:grid-cols-3 sm:grid-rows-2';
   };
 
-  // Clear full screen selection cleanly if focused remote participant disconnects
+  // Clear full screen selection cleanly if focused remote participant or shared screen disconnects
   useEffect(() => {
-    if (focusedPeerId && focusedPeerId !== 'local' && !remotePeers.some((p) => p.peerId === focusedPeerId)) {
+    if (!focusedPeerId || focusedPeerId === 'local') return;
+    if (focusedPeerId.startsWith('share:')) {
+      const sid = focusedPeerId.slice('share:'.length);
+      if (!availableScreenSources.some((s) => s.sourceId === sid)) {
+        setFocusedPeerId(null);
+      }
+      return;
+    }
+    if (!remotePeers.some((p) => p.peerId === focusedPeerId)) {
       setFocusedPeerId(null);
     }
-  }, [focusedPeerId, remotePeers]);
+  }, [availableScreenSources, focusedPeerId, remotePeers]);
 
   // Resolve active full-screen tile (either local user or selected remote participant)
   const focusedScreen = focusedPeerId
@@ -1655,7 +2064,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
             </div>
           ) : (
             <>
-              {isHost && hasAnyDashboardAI && (
+              {canManageParticipants && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1664,14 +2073,14 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
                     loadRoomParticipantPermissions();
                   }}
                   className="flex items-center space-x-1.5 px-2.5 py-1 rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-200 hover:bg-zinc-800 hover:text-white text-xs font-semibold transition-all cursor-pointer"
-                  title="Manage AI Security Permissions"
+                  title="Manage Access Privilege, Cut & Block"
                   aria-label="Manage Participant Permissions"
                 >
                   <Lock className="w-3.5 h-3.5 text-sky-400" />
-                  <span className="hidden sm:inline">Permissions</span>
-                  {roomParticipants.some((p) => !p.is_host && p.can_view_security) && (
+                  <span className="hidden sm:inline">Manage All</span>
+                  {roomParticipants.some((p) => !p.is_host && p.is_active && p.can_view_security) && (
                     <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
-                      {roomParticipants.filter((p) => !p.is_host && p.can_view_security).length}
+                      {roomParticipants.filter((p) => !p.is_host && p.is_active && p.can_view_security).length}
                     </span>
                   )}
                 </button>
@@ -1713,18 +2122,12 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         </div>
       </div>
 
-      {/* Compact Dark SCREEN ANALYSIS Selector Bar (Host-only, or permitted Participant when Host grants AI Security access) */}
-      {enableScreenAnalysis && hasSecurityAccess && (
-        <ScreenAnalysisBar
-          isHost={isHost}
-          hasSecurityAccess={hasSecurityAccess}
-          availableSources={availableScreenSources}
-          selectedSourceId={selectedScreenSourceId}
-          selectedScreenMeta={selectedScreenMeta}
-          selectionStatus={screenSelectionStatus}
-          analysisPhase={screenAnalysisPhase}
-          analysisResult={hasSecurityAccess ? screenAnalysisResult : null}
-          onSelectSource={handleSelectScreenSource}
+      {/* Separate Top-Left ACCESS PRIVILEGE Dropdown Bar (Strictly User Names + Unique IDs + ON/OFF Toggles) */}
+      {canManageParticipants && (
+        <AccessControlBar
+          roomParticipants={roomParticipants}
+          updatingPermKey={updatingPermKey}
+          onToggleSecurityPermission={handleToggleParticipantPermission}
         />
       )}
 
@@ -1928,13 +2331,32 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
               lastAnalyzedAt={lastAnalyzedAt}
               isDocked={true}
               enabledAnalyses={enabledAnalyses}
+              eligibleCandidates={eligibleCandidates}
+              selectedAnalysisCandidate={activeCandidateTarget}
+              onSelectAnalysisCandidate={handleSelectAnalysisCandidate}
               roomParticipants={roomParticipants}
+              canManageParticipants={canManageParticipants}
               onToggleSecurityPermission={handleToggleParticipantPermission}
-              updatingPermUserId={updatingPermUserId}
+              onKickParticipant={handleKickParticipant}
+              onBlockParticipant={handleBlockParticipant}
+              updatingPermKey={updatingPermKey}
+              moderatingKey={moderatingKey}
               onOpenPermissionsModal={() => {
+                setPermFeedback(null);
                 setPermissionsModalOpen(true);
                 loadRoomParticipantPermissions();
               }}
+              enableScreenAnalysis={enableScreenAnalysis}
+              availableScreenSources={availableScreenSources}
+              selectedScreenSourceId={selectedScreenSourceId}
+              selectedScreenMeta={selectedScreenMeta}
+              screenSelectionStatus={screenSelectionStatus}
+              screenAnalysisPhase={screenAnalysisPhase}
+              screenAnalysisResult={screenAnalysisResult}
+              screenAnalysesBySource={screenAnalysesBySource}
+              screenPhasesBySource={screenPhasesBySource}
+              onFocusScreenSource={(sid) => setFocusedPeerId(sid ? `share:${sid}` : null)}
+              onSelectScreenSource={handleSelectScreenSource}
             />
           </div>
         )}
@@ -1988,7 +2410,6 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
             }}
             onEndCall={() => {
               if (!isHost) {
-                resetEyeCalibration(roomCode, participantVerificationId);
                 resetVoiceBaseline(roomCode, participantVerificationId);
               }
               endCall();
@@ -2025,15 +2446,14 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         </div>
       </div>
 
-      {/* Synchronized Bottom Temporary Popups for Eye Movement & Voice Verification (when Eye/Voice selected) */}
-      {!isNormalMode && (enableEyeAnalysis || enableVoiceAnalysis) && bottomVerificationAlerts.length > 0 && (
+      {/* Synchronized Bottom Temporary Popups for Voice Verification (when Voice selected) */}
+      {!isNormalMode && enableVoiceAnalysis && bottomVerificationAlerts.length > 0 && (
         <div
           className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 w-full max-w-md px-4 space-y-2 pointer-events-none"
           aria-live="polite"
         >
           {bottomVerificationAlerts.map((alert) => {
-            const isEye = alert.alertType === 'eye_look_away' || alert.alertType === 'eye_status';
-            const isInfo = alert.alertType === 'inconclusive' || alert.alertType === 'eye_status';
+            const isInfo = alert.alertType === 'inconclusive';
             const boxStyle = isInfo
               ? 'bg-slate-900/95 border-sky-400/60 text-sky-100'
               : 'bg-amber-950/95 border-amber-400/70 text-amber-100';
@@ -2044,11 +2464,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
                 className={`pointer-events-auto rounded-2xl border px-4 py-2.5 shadow-2xl backdrop-blur-md flex items-center justify-between space-x-3 text-xs font-semibold ${boxStyle}`}
               >
                 <div className="flex items-center space-x-2.5">
-                  {isEye ? (
-                    <Eye className={`w-4 h-4 shrink-0 ${isInfo ? 'text-sky-300' : 'text-amber-300'}`} />
-                  ) : (
-                    <Mic className={`w-4 h-4 shrink-0 ${isInfo ? 'text-sky-300' : 'text-amber-300'}`} />
-                  )}
+                  <Mic className={`w-4 h-4 shrink-0 ${isInfo ? 'text-sky-300' : 'text-amber-300'}`} />
                   <span className="leading-snug">{alert.message}</span>
                 </div>
                 <button
@@ -2110,8 +2526,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         aria-hidden="true"
       />
 
-      {/* Host Participant AI Security Permission Management Modal */}
-      {isHost && permissionsModalOpen && (
+      {/* Manage All: Access Privilege, Cut from Call & Block User Modal */}
+      {canManageParticipants && permissionsModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
           role="dialog"
@@ -2120,20 +2536,20 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
           onClick={() => setPermissionsModalOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden text-white"
+            className="w-full max-w-xl rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden text-white"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-4 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
                 <div className="w-9 h-9 rounded-xl bg-deepsea-800 border border-sky-500/40 flex items-center justify-center text-sky-400">
-                  <Lock className="w-4 h-4" />
+                  <Shield className="w-4 h-4" />
                 </div>
                 <div>
                   <h3 id="perm-modal-title" className="text-sm font-extrabold uppercase tracking-wider text-white">
-                    AI Security Access Control
+                    Manage All · Access, Cut &amp; Block
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    Grant or revoke participant access to AI Security reports
+                    Grant AI Security privileges, cut users from the call, or block accounts for {roomCode}
                   </p>
                 </div>
               </div>
@@ -2166,60 +2582,116 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
               ) : roomParticipants.length === 0 ? (
                 <p className="text-xs text-slate-400 text-center py-6">No room participants found yet.</p>
               ) : (
-                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
                   {roomParticipants.map((p) => {
-                    const isUpdating = updatingPermUserId === p.user_id;
+                    const pid = p.participant_id || `P-${String(p.participant_record_id || p.user_id).padStart(6, '0')}`;
+                    const isUpdating = updatingPermKey === pid;
+                    const isModerating = moderatingKey === pid;
+                    const isBusy = isUpdating || isModerating;
+                    const isBlocked = Boolean(p.is_blocked);
+                    const isActive = Boolean(p.is_active) && !isBlocked;
+
                     return (
                       <div
-                        key={p.user_id}
-                        className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/80 border border-slate-800"
+                        key={pid}
+                        data-testid={`manage-all-row-${pid}`}
+                        className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/80 border border-slate-800"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center space-x-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                             <UserCheck className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                             <span className="text-xs font-bold text-white truncate">{p.display_name}</span>
                             <span
                               className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${
                                 p.is_host
                                   ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                                  : p.is_active
+                                  : isBlocked
+                                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                  : isActive
                                   ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                                   : 'bg-slate-800 text-slate-400 border border-slate-700'
                               }`}
                             >
-                              {p.is_host ? 'Host' : p.is_active ? 'Participant' : 'Left'}
+                              {p.is_host ? 'Host' : isBlocked ? 'Blocked' : isActive ? 'In Call' : 'Left'}
                             </span>
+                            {!p.is_host && isActive && p.can_view_security && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                Privilege ON
+                              </span>
+                            )}
                           </div>
                           {p.email && <p className="text-[11px] text-slate-400 truncate mt-0.5 pl-5">{p.email}</p>}
+                          <p
+                            data-testid={`manage-all-id-${pid}`}
+                            className="text-[10px] font-mono text-sky-300 mt-0.5 pl-5 break-all"
+                          >
+                            ID: {pid}
+                          </p>
                         </div>
 
                         {p.is_host ? (
                           <span className="text-[11px] font-semibold text-emerald-400 px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-800/50 shrink-0">
-                            Default Access
+                            Protected Host
                           </span>
                         ) : (
-                          <button
-                            type="button"
-                            disabled={isUpdating || !p.is_active}
-                            onClick={() => handleToggleParticipantPermission(p)}
-                            className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer disabled:opacity-45 shrink-0 ${
-                              p.can_view_security
-                                ? 'bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border-rose-500/50'
-                                : 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/50'
-                            }`}
-                          >
-                            {p.can_view_security ? (
-                              <>
-                                <Lock className="w-3.5 h-3.5" />
-                                <span>{isUpdating ? 'Updating...' : 'Revoke Access'}</span>
-                              </>
-                            ) : (
-                              <>
-                                <Unlock className="w-3.5 h-3.5" />
-                                <span>{isUpdating ? 'Updating...' : 'Grant Access'}</span>
-                              </>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            {!isBlocked && (
+                              <button
+                                type="button"
+                                disabled={isBusy || !isActive}
+                                data-testid={`manage-all-toggle-${pid}`}
+                                onClick={() => handleToggleParticipantPermission(p)}
+                                className={`inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer disabled:opacity-45 ${
+                                  p.can_view_security
+                                    ? 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/50'
+                                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                                }`}
+                              >
+                                {p.can_view_security ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                                <span>{isUpdating ? '...' : p.can_view_security ? 'Privilege ON' : 'Grant ON'}</span>
+                              </button>
                             )}
-                          </button>
+
+                            {isActive && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                data-testid={`manage-all-kick-${pid}`}
+                                onClick={() => handleKickParticipant(p)}
+                                title={`Cut ${p.display_name} (${pid}) from the call`}
+                                className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/50 transition-all cursor-pointer disabled:opacity-45"
+                              >
+                                <PhoneOff className="w-3.5 h-3.5" />
+                                <span>{isModerating ? '...' : 'Cut'}</span>
+                              </button>
+                            )}
+
+                            {isBlocked ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                data-testid={`manage-all-unblock-${pid}`}
+                                onClick={() => handleUnblockParticipant(p)}
+                                title={`Unblock ${p.display_name} (${pid}) for room ${roomCode}`}
+                                className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-sky-600/20 hover:bg-sky-600/30 text-sky-300 border border-sky-500/50 transition-all cursor-pointer disabled:opacity-45"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>{isModerating ? '...' : 'Unblock'}</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                data-testid={`manage-all-block-${pid}`}
+                                onClick={() => handleBlockParticipant(p)}
+                                title={`Block ${p.display_name} (${pid}) from rejoining ${roomCode}`}
+                                className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/50 transition-all cursor-pointer disabled:opacity-45"
+                              >
+                                <Ban className="w-3.5 h-3.5" />
+                                <span>{isModerating ? '...' : 'Block'}</span>
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     );
@@ -2227,12 +2699,14 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-800 text-[11px] text-slate-400">
-                <span>AI Security access is restricted to the Host unless granted here.</span>
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-800 text-[11px] text-slate-400">
+                <span>
+                  Cut removes a user from this call. Block removes them and prevents their account from rejoining {roomCode}.
+                </span>
                 <button
                   type="button"
                   onClick={loadRoomParticipantPermissions}
-                  className="text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
+                  className="text-sky-400 hover:text-sky-300 font-semibold cursor-pointer shrink-0"
                 >
                   Refresh
                 </button>

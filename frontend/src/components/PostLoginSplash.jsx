@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Shield } from 'lucide-react';
 
 /**
@@ -12,26 +12,48 @@ export default function PostLoginSplash({ onComplete }) {
   const [showLogo, setShowLogo] = useState(false);
   const [showText, setShowText] = useState(false);
   const [fadingOut, setFadingOut] = useState(false);
+  const onCompleteRef = useRef(onComplete);
+  const completedRef = useRef(false);
+
+  useEffect(() => {
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
+
+  const finishSplash = () => {
+    if (completedRef.current) return;
+    completedRef.current = true;
+    setFadingOut(true);
+    if (onCompleteRef.current) onCompleteRef.current();
+  };
 
   useEffect(() => {
     const tLogo = setTimeout(() => setShowLogo(true), 50);
     const tText = setTimeout(() => setShowText(true), 850);
     const tFade = setTimeout(() => setFadingOut(true), 2600);
     const tDone = setTimeout(() => {
-      if (onComplete) onComplete();
+      finishSplash();
     }, 3200);
+
+    const handleKey = (e) => {
+      if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
+        finishSplash();
+      }
+    };
+    window.addEventListener('keydown', handleKey);
 
     return () => {
       clearTimeout(tLogo);
       clearTimeout(tText);
       clearTimeout(tFade);
       clearTimeout(tDone);
+      window.removeEventListener('keydown', handleKey);
     };
-  }, [onComplete]);
+  }, []);
 
   return (
     <div
-      className={`fixed inset-0 z-50 bg-black flex flex-col items-center justify-center px-6 select-none transition-all duration-500 ease-out ${
+      onClick={finishSplash}
+      className={`fixed inset-0 z-50 bg-black flex flex-col items-center justify-center px-6 select-none cursor-pointer transition-all duration-500 ease-out ${
         fadingOut ? 'opacity-0 scale-105 pointer-events-none' : 'opacity-100 scale-100'
       }`}
       role="status"

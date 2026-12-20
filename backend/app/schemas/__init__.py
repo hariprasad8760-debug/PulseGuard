@@ -18,12 +18,6 @@ from app.schemas.lip import (
     AudioSampleInput,
     LipResetRequest,
 )
-from app.schemas.gaze import (
-    GazeAnalyzeRequest,
-    GazeAnalyzeResponse,
-    GazeFrameInput,
-    GazeResetRequest,
-)
 from app.schemas.risk import (
     RiskAssessRequest,
     RiskAssessResponse,
@@ -60,10 +54,6 @@ __all__ = [
     "LipFrameInput",
     "AudioSampleInput",
     "LipResetRequest",
-    "GazeAnalyzeRequest",
-    "GazeAnalyzeResponse",
-    "GazeFrameInput",
-    "GazeResetRequest",
     "RiskAssessRequest",
     "RiskAssessResponse",
     "RiskResetRequest",

@@ -2,10 +2,11 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, Cpu, Activity, Brain, ChevronDown, ChevronUp,
   X, Server, CheckCircle2, AlertTriangle, Clock, RefreshCw,
-  Layers, Lock, Unlock, Sparkles, Users
+  Layers, Lock, Unlock, Sparkles, Users, Monitor, PhoneOff, Ban
 } from 'lucide-react';
 import { checkBackendHealth, getBackendStatus } from '../services/api';
 import OverallReviewDashboard from './OverallReviewDashboard';
+import { resolveScreenStatusIndicators } from './ScreenAnalysisBar';
 
 /**
  * LiveBvpWaveform — 60 FPS Continuous Streaming Cardiac Monitor.
@@ -244,16 +245,48 @@ export default function SecurityPanel({
   userName = 'You',
   lastAnalyzedAt = null,
   isDocked = false,
+  eligibleCandidates = [],
+  selectedAnalysisCandidate = null,
+  onSelectAnalysisCandidate = null,
   roomParticipants = [],
   onToggleSecurityPermission,
-  updatingPermUserId = null,
+  onKickParticipant,
+  onBlockParticipant,
+  updatingPermKey = null,
+  moderatingKey = null,
   onOpenPermissionsModal,
-  enabledAnalyses = null
+  canManageParticipants = false,
+  enabledAnalyses = null,
+  enableScreenAnalysis = false,
+  availableScreenSources = [],
+  selectedScreenSourceId = null,
+  selectedScreenMeta = null,
+  screenSelectionStatus = null,
+  screenAnalysisPhase = 'idle',
+  screenAnalysisResult = null,
+  screenAnalysesBySource = {},
+  screenPhasesBySource = {},
+  onFocusScreenSource = null,
+  onSelectScreenSource = null
 }) {
   const [technicalExpanded, setTechnicalExpanded] = useState(false);
+  const [analysisDropdownOpen, setAnalysisDropdownOpen] = useState(false);
+  const analysisDropdownRef = useRef(null);
   const [backendState, setBackendState] = useState('checking'); // 'checking' | 'connected' | 'unavailable'
   const [backendModules, setBackendModules] = useState(null);
-  const [selectedRiskView, setSelectedRiskView] = useState('auto'); // 'auto' | 'local' | peerId
+  const [selectedRiskView, setSelectedRiskView] = useState('auto'); // legacy fallback
+
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (analysisDropdownRef.current && !analysisDropdownRef.current.contains(e.target)) {
+        setAnalysisDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
+
+  const hasSelectedCandidate = Boolean(selectedAnalysisCandidate && selectedAnalysisCandidate.participant_id);
 
   // Periodic health + module readiness check (/api/health & /api/status)
   useEffect(() => {
@@ -438,6 +471,17 @@ export default function SecurityPanel({
     return 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700';
   };
 
+  const showParticipantControls = Boolean(isHost && canManageParticipants);
+  const selectedLiveScreen =
+    availableScreenSources.find((src) => src.sourceId === selectedScreenSourceId) || null;
+  const effectiveSelectedScreen =
+    selectedLiveScreen || (selectedScreenMeta?.active ? selectedScreenMeta : null);
+  const screenIndicators = resolveScreenStatusIndicators({
+    selectionStatus: screenSelectionStatus,
+    analysisPhase: screenAnalysisPhase,
+    selectedSource: effectiveSelectedScreen
+  });
+
   // Derive visual-only Lip Movement display label (no voice/audio analysis in SecurityPanel)
   const lipReady = backendState !== 'unavailable' && lipStatus !== 'unavailable' && lipData?.status === 'success';
   const lipTrackingLabel =
@@ -447,23 +491,14 @@ export default function SecurityPanel({
       ? lipData.lip_tracking_status || 'Normal'
       : 'Insufficient Data';
 
-  // Resolve active Unified Risk Dashboard target (supports Interviewer monitoring Candidate or Local view)
+  // Resolve active Unified Risk Dashboard target strictly for the single selected candidate
   const peerRiskList = Object.values(peerRiskMap || {});
-  let displayedRisk = riskAssessment;
-  let displayedTargetLabel = `${userName} (${isHost ? 'Interviewer / Local' : 'Candidate / Local'})`;
-
-  if (selectedRiskView !== 'local') {
-    if (selectedRiskView === 'auto' && peerRiskList.length > 0 && (isHost || !displayedRisk)) {
-      displayedRisk = peerRiskList[0].assessment;
-      displayedTargetLabel = `${peerRiskList[0].participantName} (${peerRiskList[0].isHost ? 'Interviewer' : 'Candidate'})`;
-    } else if (selectedRiskView !== 'auto') {
-      const match = peerRiskList.find((p) => p.peerId === selectedRiskView);
-      if (match) {
-        displayedRisk = match.assessment;
-        displayedTargetLabel = `${match.participantName} (${match.isHost ? 'Interviewer' : 'Candidate'})`;
-      }
-    }
-  }
+  const displayedRisk = hasSelectedCandidate ? riskAssessment : null;
+  const displayedTargetLabel = hasSelectedCandidate
+    ? `${selectedAnalysisCandidate.display_name} (${selectedAnalysisCandidate.participant_id})`
+    : eligibleCandidates.length === 0
+    ? 'No permitted candidate'
+    : 'No candidate selected';
 
   const riskLevelText = backendState === 'unavailable' ? 'INCONCLUSIVE' : (displayedRisk?.risk_level || 'INCONCLUSIVE');
 
@@ -596,13 +631,268 @@ export default function SecurityPanel({
             </div>
           </div>
 
+          {/* ALL SCREENS LIVE ANALYSIS — Single Eligible Candidate Dropdown Selector */}
+          <section
+            ref={analysisDropdownRef}
+            data-testid="all-screens-analysis-overview"
+            className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-xs space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+              <div className="flex items-center space-x-2 min-w-0">
+                <Layers className="w-4 h-4 text-deepsea-700 dark:text-sky-400 shrink-0" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white truncate">
+                  All Screens Live Analysis
+                </h3>
+                {isHost ? (
+                  <div className="relative shrink-0">
+                    <button
+                      type="button"
+                      data-testid="analysis-candidate-dropdown-btn"
+                      aria-haspopup="listbox"
+                      aria-expanded={analysisDropdownOpen}
+                      aria-label="Select candidate for live AI analysis"
+                      onClick={() => setAnalysisDropdownOpen((open) => !open)}
+                      className="inline-flex items-center space-x-1.5 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-800 dark:text-slate-100 transition-colors cursor-pointer"
+                    >
+                      <span className="truncate max-w-[125px]">
+                        {hasSelectedCandidate
+                          ? selectedAnalysisCandidate.display_name
+                          : eligibleCandidates.length > 0
+                          ? 'Select'
+                          : 'None'}
+                      </span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-sky-500 dark:text-sky-400 shrink-0 transition-transform duration-150 ${
+                          analysisDropdownOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {analysisDropdownOpen && (
+                      <div
+                        data-testid="analysis-candidate-dropdown-menu"
+                        role="listbox"
+                        aria-label="Eligible candidates for AI analysis"
+                        className="absolute left-0 mt-1.5 w-64 sm:w-72 rounded-xl bg-white dark:bg-[#0b111e] border border-slate-200 dark:border-slate-700/90 shadow-2xl p-1.5 z-50 space-y-1"
+                      >
+                        <div className="px-2 py-1 border-b border-slate-100 dark:border-slate-800">
+                          <p className="text-[10px] font-extrabold uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                            Permitted Candidates ({eligibleCandidates.length})
+                          </p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Only the selected candidate runs active AI analysis.
+                          </p>
+                        </div>
+
+                        {eligibleCandidates.length === 0 ? (
+                          <p className="px-2.5 py-2 text-[11px] text-slate-500 dark:text-slate-400">
+                            No candidate has AI security permission enabled yet.
+                          </p>
+                        ) : (
+                          <>
+                            {eligibleCandidates.map((cand) => {
+                              const isSelected =
+                                selectedAnalysisCandidate?.participant_id === cand.participant_id;
+                              return (
+                                <button
+                                  key={cand.participant_id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  data-testid={`analysis-candidate-option-${cand.participant_id}`}
+                                  onClick={() => {
+                                    setAnalysisDropdownOpen(false);
+                                    if (onSelectAnalysisCandidate) {
+                                      onSelectAnalysisCandidate(cand.participant_id);
+                                    }
+                                  }}
+                                  className={`w-full text-left px-2.5 py-2 rounded-lg border transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                                    isSelected
+                                      ? 'bg-sky-50 dark:bg-sky-950/60 border-sky-400 dark:border-sky-500/70'
+                                      : 'bg-slate-50 dark:bg-slate-900/90 border-transparent hover:border-slate-300 dark:hover:border-slate-700'
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex items-center space-x-1.5">
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                          cand.hasLiveVideo ? 'bg-emerald-500' : 'bg-amber-400'
+                                        }`}
+                                      />
+                                      <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                        {cand.display_name}
+                                      </span>
+                                    </div>
+                                    <p className="text-[10px] font-mono text-sky-600 dark:text-sky-300 pl-3 break-all">
+                                      ID: {cand.participant_id}
+                                    </p>
+                                  </div>
+                                  <span
+                                    className={`text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                                      isSelected
+                                        ? 'bg-sky-500/20 text-sky-700 dark:text-sky-300'
+                                        : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    {isSelected ? 'Active' : cand.hasLiveVideo ? 'Ready' : 'No Cam'}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                            {hasSelectedCandidate && (
+                              <button
+                                type="button"
+                                data-testid="analysis-candidate-clear-btn"
+                                onClick={() => {
+                                  setAnalysisDropdownOpen(false);
+                                  if (onSelectAnalysisCandidate) {
+                                    onSelectAnalysisCandidate(null);
+                                  }
+                                }}
+                                className="w-full text-center py-1.5 rounded-lg text-[10px] font-bold text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                Stop Active Analysis
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 shrink-0">
+                    Host Controlled
+                  </span>
+                )}
+              </div>
+              <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                {eligibleCandidates.length} eligible
+              </span>
+            </div>
+
+            {eligibleCandidates.length === 0 ? (
+              <div
+                data-testid="analysis-empty-no-permission"
+                className="rounded-xl p-3 bg-slate-50 dark:bg-slate-800/50 border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 space-y-1"
+              >
+                <p className="font-semibold text-slate-800 dark:text-slate-100">
+                  No candidates granted AI security permission.
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Candidates remain in normal video call mode until the host toggles their permission ON in Access Privilege.
+                </p>
+              </div>
+            ) : !hasSelectedCandidate ? (
+              <div
+                data-testid="analysis-empty-select-prompt"
+                className="rounded-xl p-3 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 text-xs text-sky-900 dark:text-sky-200 space-y-1"
+              >
+                <p className="font-semibold">
+                  Select a candidate from the dropdown to start live AI analysis.
+                </p>
+                <p className="text-[11px] text-sky-700 dark:text-sky-300/85">
+                  Only one candidate undergoes active AI analysis at a time.
+                </p>
+              </div>
+            ) : (() => {
+              const cand = selectedAnalysisCandidate;
+              const entryRisk =
+                riskAssessment?.risk_level && backendState !== 'unavailable'
+                  ? riskAssessment.risk_level
+                  : 'INCONCLUSIVE';
+              const entryRiskPct =
+                riskAssessment?.risk_score_pct !== null && riskAssessment?.risk_score_pct !== undefined
+                  ? `${Math.round(riskAssessment.risk_score_pct)}%`
+                  : '--%';
+              const entryFaceOk = Boolean(faceData?.face_detected);
+              const entryBpm =
+                rppgData?.signal_available && rppgData?.heart_rate_bpm
+                  ? `${rppgData.heart_rate_bpm} BPM`
+                  : rppgStatus === 'collecting'
+                  ? 'Collecting'
+                  : rppgStatus === 'analyzing'
+                  ? 'Analyzing'
+                  : '-- BPM';
+              const entryDf =
+                dfDisplay?.label || (deepfakeStatus === 'analyzing' ? 'Analyzing' : 'Inconclusive');
+              const entryLip = lipTrackingLabel || 'Insufficient Data';
+              const entryTemp = tempDisplay?.label || 'Insufficient Data';
+
+              const riskPillClass =
+                entryRisk === 'HIGH RISK'
+                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/40'
+                  : entryRisk === 'MEDIUM RISK'
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                  : entryRisk === 'LOW RISK'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+
+              return (
+                <div
+                  data-testid={`screen-analysis-card-${cand.participant_id}`}
+                  className="w-full rounded-xl p-3 border bg-sky-50/80 dark:bg-sky-950/40 border-sky-400 dark:border-sky-500/80 ring-1 ring-sky-400/30 space-y-2 transition-all"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center space-x-1.5 flex-wrap gap-y-0.5">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            entryFaceOk ? 'bg-emerald-500' : 'bg-amber-400'
+                          }`}
+                        />
+                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {cand.display_name}
+                        </span>
+                        <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200 shrink-0">
+                          Candidate · Active
+                        </span>
+                      </div>
+                      <p
+                        data-testid="active-analysis-participant-id"
+                        className="text-[10px] font-mono text-sky-700 dark:text-sky-300 pl-3.5 mt-0.5 break-all"
+                      >
+                        ID: {cand.participant_id}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-[9px] font-extrabold uppercase px-2 py-0.5 rounded-full border shrink-0 ${riskPillClass}`}
+                    >
+                      {entryRisk} · {entryRiskPct}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-slate-700 dark:text-slate-200 font-medium pl-3.5 pt-1 border-t border-sky-200/60 dark:border-sky-800/50">
+                    <span>
+                      Face: <strong>{entryFaceOk ? `${faceData.face_count || 1} Detected` : 'None'}</strong>
+                    </span>
+                    <span>
+                      rPPG: <strong>{entryBpm}</strong>
+                    </span>
+                    <span>
+                      CNN: <strong>{entryDf}</strong>
+                    </span>
+                    <span>
+                      Lip: <strong>{entryLip}</strong>
+                    </span>
+                    <span className="col-span-2">
+                      Consistency / Temporal: <strong>{entryTemp}</strong>
+                    </span>
+                    <span className="col-span-2">
+                      Risk Score: <strong>{entryRisk} ({entryRiskPct})</strong>
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+          </section>
+
           <OverallReviewDashboard
             riskLevelText={riskLevelText}
             displayedRisk={displayedRisk}
             backendState={backendState}
             backendModules={backendModules}
             enabledAnalyses={enabledAnalyses}
-            peerRiskList={peerRiskList}
+            peerRiskList={[]}
             selectedRiskView={selectedRiskView}
             onSelectRiskView={setSelectedRiskView}
             isHost={isHost}
@@ -619,71 +909,6 @@ export default function SecurityPanel({
             temporalData={temporalData}
             temporalStatus={temporalStatus}
           />
-
-          {/* Host-Only Participant Access Control Section */}
-          {isHost && (
-            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs space-y-2.5">
-              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
-                <div className="flex items-center space-x-2">
-                  <Users className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
-                    Participant Security Access
-                  </h3>
-                </div>
-                {onOpenPermissionsModal && (
-                  <button
-                    type="button"
-                    onClick={onOpenPermissionsModal}
-                    className="text-[11px] font-semibold text-deepsea-700 dark:text-sky-400 hover:underline cursor-pointer"
-                  >
-                    Manage All
-                  </button>
-                )}
-              </div>
-
-              {roomParticipants.filter((p) => !p.is_host).length === 0 ? (
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  No external participants joined yet. AI Security is Host-only by default.
-                </p>
-              ) : (
-                <div className="space-y-1.5">
-                  {roomParticipants
-                    .filter((p) => !p.is_host)
-                    .map((p) => {
-                      const busy = updatingPermUserId === p.user_id;
-                      return (
-                        <div
-                          key={p.user_id}
-                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <p className="font-semibold text-slate-800 dark:text-white truncate">{p.display_name}</p>
-                            <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                              {p.is_active ? (p.can_view_security ? 'Permitted' : 'Restricted') : 'Left room'}
-                            </p>
-                          </div>
-                          {onToggleSecurityPermission && (
-                            <button
-                              type="button"
-                              disabled={busy || !p.is_active}
-                              onClick={() => onToggleSecurityPermission(p)}
-                              className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-45 shrink-0 ${
-                                p.can_view_security
-                                  ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                                  : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                              }`}
-                            >
-                              {p.can_view_security ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-                              <span>{busy ? '...' : p.can_view_security ? 'Revoke' : 'Grant'}</span>
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                </div>
-              )}
-            </section>
-          )}
 
           {/* Section 1: Human Liveness Assessment */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
@@ -1223,6 +1448,272 @@ export default function SecurityPanel({
               </div>
             )}
           </section>
+
+          {/* Dedicated Shared Screen Analysis Section (shows ALL active shared screens, separate from Manage All) */}
+          {enableScreenAnalysis && (
+            <section
+              data-testid="shared-screen-analysis-section"
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs space-y-3"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
+                <div className="flex items-center space-x-2">
+                  <Monitor className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                    Shared Screen Analysis ({availableScreenSources.length || Object.keys(screenAnalysesBySource).length})
+                  </h3>
+                </div>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full border bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700">
+                  {availableScreenSources.length > 0 ? 'MONITORING ALL' : (screenIndicators.secondaryLabel || screenIndicators.primaryLabel)}
+                </span>
+              </div>
+
+              {(() => {
+                const mergedMap = new Map();
+                availableScreenSources.forEach((src) => {
+                  mergedMap.set(src.sourceId, {
+                    sourceId: src.sourceId,
+                    label: src.label,
+                    ownerName: src.isLocal ? `${userName || 'You'} (You)` : (src.ownerName || 'Participant'),
+                    displaySurface: src.displaySurface || null,
+                    width: src.width || null,
+                    height: src.height || null,
+                    isLive: true,
+                    phase: screenPhasesBySource[src.sourceId] || 'analyzing',
+                    result: screenAnalysesBySource[src.sourceId] || null
+                  });
+                });
+                Object.entries(screenAnalysesBySource || {}).forEach(([sid, res]) => {
+                  if (!mergedMap.has(sid) && res) {
+                    mergedMap.set(sid, {
+                      sourceId: sid,
+                      label: res.source_label || sid,
+                      ownerName: res.owner_name || 'Participant',
+                      displaySurface: res.display_surface || null,
+                      width: res.resolution?.width || null,
+                      height: res.resolution?.height || null,
+                      isLive: true,
+                      phase: screenPhasesBySource[sid] || 'active',
+                      result: res
+                    });
+                  }
+                });
+                const cards = Array.from(mergedMap.values());
+
+                if (cards.length === 0) {
+                  return (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      No active shared screens in this call yet. Every shared screen will appear and be analyzed automatically here.
+                    </p>
+                  );
+                }
+
+                return (
+                  <div className="space-y-2">
+                    {cards.map((card) => {
+                      const r = card.result;
+                      const resText =
+                        r?.resolution?.width && r?.resolution?.height
+                          ? `${r.resolution.width}×${r.resolution.height}`
+                          : card.width && card.height
+                          ? `${card.width}×${card.height}`
+                          : null;
+                      const phaseColor =
+                        card.phase === 'active'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                          : card.phase === 'unavailable'
+                          ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                          : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800';
+
+                      return (
+                        <div
+                          key={card.sourceId}
+                          data-testid={`shared-screen-card-${card.sourceId}`}
+                          className="rounded-xl p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70 space-y-2 text-[11px]"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="font-bold text-slate-900 dark:text-white truncate">{card.label}</p>
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                Owner: {card.ownerName}
+                                {card.displaySurface ? ` · ${card.displaySurface}` : ''}
+                                {resText ? ` · ${resText}` : ''}
+                              </p>
+                            </div>
+                            <span className={`text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded-full border shrink-0 ${phaseColor}`}>
+                              {card.phase === 'active' ? 'Active' : card.phase === 'unavailable' ? 'Unavailable' : 'Analyzing'}
+                            </span>
+                          </div>
+
+                          {r ? (
+                            <div className="space-y-1 border-t border-slate-200/70 dark:border-slate-700/60 pt-1.5">
+                              <div className="flex justify-between gap-2">
+                                <span className="text-slate-500 dark:text-slate-400">Activity:</span>
+                                <span className={`font-bold ${r.unexpected_change_detected ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-white'}`}>
+                                  {r.activity_state || 'Monitoring'}
+                                </span>
+                              </div>
+                              {r.visual_content_profile && (
+                                <div className="flex justify-between gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400">Profile:</span>
+                                  <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                                    {r.visual_content_profile}
+                                  </span>
+                                </div>
+                              )}
+                              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-slate-600 dark:text-slate-300">
+                                {r.frame_change_score !== null && r.frame_change_score !== undefined && (
+                                  <span>Diff: <strong>{Number(r.frame_change_score).toFixed(3)}</strong></span>
+                                )}
+                                <span>Switches: <strong>{r.switch_count_in_window ?? 0}</strong></span>
+                                {r.external_overlay_or_split_detected && (
+                                  <span className="text-amber-600 dark:text-amber-400 font-bold">Split/Overlay</span>
+                                )}
+                              </div>
+                              {Array.isArray(r.observations) && r.observations.length > 0 && (
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug pt-0.5">
+                                  {r.observations[0]}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400 italic">
+                              Capturing frames for visual screen analysis...
+                            </p>
+                          )}
+
+                          <div className="flex items-center gap-2 pt-0.5">
+                            {onFocusScreenSource && (
+                              <button
+                                type="button"
+                                onClick={() => onFocusScreenSource(card.sourceId)}
+                                className="px-2 py-1 rounded-lg text-[10px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 cursor-pointer"
+                              >
+                                Full Size in Call
+                              </button>
+                            )}
+                            {onSelectScreenSource && selectedScreenSourceId !== card.sourceId && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectScreenSource(card.sourceId)}
+                                className="px-2 py-1 rounded-lg text-[10px] font-semibold bg-slate-200/70 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300/80 dark:hover:bg-slate-600 cursor-pointer"
+                              >
+                                Set Primary
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </section>
+          )}
+
+          {/* Separate Participant Access & Moderation Section (ZERO screen details inside) */}
+          {showParticipantControls && (
+            <section
+              data-testid="participant-moderation-section"
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs space-y-2.5"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
+                <div className="flex items-center space-x-2">
+                  <Users className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                    Participant Security Access
+                  </h3>
+                </div>
+                {onOpenPermissionsModal && (
+                  <button
+                    type="button"
+                    data-testid="security-panel-manage-all-btn"
+                    onClick={onOpenPermissionsModal}
+                    className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/60 text-deepsea-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-800/70 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors cursor-pointer"
+                  >
+                    Manage All
+                  </button>
+                )}
+              </div>
+
+              {roomParticipants.filter((p) => !p.is_host).length === 0 ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  No external participants joined yet. AI Security is Host-only by default.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {roomParticipants
+                    .filter((p) => !p.is_host)
+                    .map((p) => {
+                      const pid = p.participant_id || `P-${String(p.participant_record_id || p.user_id).padStart(6, '0')}`;
+                      const busy = updatingPermKey === pid || moderatingKey === pid;
+                      const isBlocked = Boolean(p.is_blocked);
+                      const isActive = Boolean(p.is_active) && !isBlocked;
+                      return (
+                        <div
+                          key={pid}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-800 dark:text-white truncate">{p.display_name}</p>
+                            <p className="text-[10px] font-mono text-sky-600 dark:text-sky-300 break-all">ID: {pid}</p>
+                            <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {isBlocked
+                                ? 'Blocked for room'
+                                : isActive
+                                ? p.can_view_security
+                                  ? 'Privilege ON'
+                                  : 'Restricted'
+                                : 'Left call'}
+                            </p>
+                          </div>
+                          <div className="flex items-center space-x-1.5 shrink-0">
+                            {onToggleSecurityPermission && !isBlocked && (
+                              <button
+                                type="button"
+                                disabled={busy || !isActive}
+                                onClick={() => onToggleSecurityPermission(p)}
+                                className={`inline-flex items-center space-x-1 px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer disabled:opacity-45 ${
+                                  p.can_view_security
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                                }`}
+                              >
+                                {p.can_view_security ? <Unlock className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                                <span>{updatingPermKey === pid ? '...' : p.can_view_security ? 'ON' : 'OFF'}</span>
+                              </button>
+                            )}
+                            {onKickParticipant && isActive && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => onKickParticipant(p)}
+                                title={`Cut ${p.display_name} (${pid}) from call`}
+                                className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 cursor-pointer disabled:opacity-45"
+                              >
+                                <PhoneOff className="w-3 h-3" />
+                                <span>Cut</span>
+                              </button>
+                            )}
+                            {onBlockParticipant && !isBlocked && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => onBlockParticipant(p)}
+                                title={`Block ${p.display_name} (${pid}) from rejoining room`}
+                                className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg text-[11px] font-bold bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 cursor-pointer disabled:opacity-45"
+                              >
+                                <Ban className="w-3 h-3" />
+                                <span>Block</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </section>
+          )}
 
         </div>
       </aside>

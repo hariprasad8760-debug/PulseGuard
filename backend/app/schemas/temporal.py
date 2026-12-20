@@ -68,10 +68,6 @@ class TemporalAnalyzeRequest(BaseModel):
         default=None,
         description="Latest Lip Movement & A/V Sync analysis payload"
     )
-    latest_gaze: Optional[Dict[str, Any]] = Field(
-        default=None,
-        description="Latest Eye Gaze Tracking analysis payload"
-    )
 
 
 class TemporalResetRequest(BaseModel):
@@ -111,7 +107,6 @@ class BehaviouralSummary(BaseModel):
     )
     lip_consistency: str = Field(default="Insufficient Data")
     audio_video_sync: str = Field(default="Insufficient Data")
-    gaze_pattern: str = Field(default="Insufficient Data")
 
 
 class ModelAvailabilitySummary(BaseModel):
@@ -120,7 +115,6 @@ class ModelAvailabilitySummary(BaseModel):
     rppg: str = Field(..., description="Available, Evaluating, Insufficient Data, or Unavailable")
     deepfake_cnn: str = Field(..., description="Available, Insufficient Data, or Unavailable")
     lip_analysis: str = Field(default="Unavailable", description="Available, Insufficient Data, or Unavailable")
-    eye_gaze: str = Field(default="Unavailable", description="Available, Insufficient Data, or Unavailable")
     aligned_window_ms: float = Field(default=0.0)
 
 

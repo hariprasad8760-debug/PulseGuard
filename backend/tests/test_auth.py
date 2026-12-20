@@ -118,18 +118,33 @@ def test_register_invalid_short_password():
 
 
 def test_forgot_and_reset_password_flow():
-    """Verify forgot password OTP flow updates the hashed password in MySQL."""
+    """Verify forgot password OTP flow updates the hashed password in MySQL and revokes old sessions."""
     from app.routes.auth import OTP_STORE
 
+    reset_email = "reset.flow.test@pulseguard.ai"
+    _cleanup_user_by_email(reset_email)
+
     try:
-        forgot_res = client.post("/api/auth/forgot-password", json={"email": "dr.jane.doe@pulseguard.ai"})
+        reg_res = client.post(
+            "/api/auth/register",
+            json={
+                "name": "Reset Tester",
+                "email": reset_email,
+                "password": "OldPassword2026!",
+                "role": "Participant",
+            },
+        )
+        assert reg_res.status_code == 201
+        old_token = reg_res.json()["token"]
+
+        forgot_res = client.post("/api/auth/forgot-password", json={"email": reset_email})
         assert forgot_res.status_code == 200
-        assert "dr.jane.doe@pulseguard.ai" in OTP_STORE
-        otp = OTP_STORE["dr.jane.doe@pulseguard.ai"]["otp"]
+        assert reset_email in OTP_STORE
+        otp = OTP_STORE[reset_email]["otp"]
 
         verify_res = client.post(
             "/api/auth/verify-otp",
-            json={"email": "dr.jane.doe@pulseguard.ai", "otp": otp},
+            json={"email": reset_email, "otp": otp},
         )
         assert verify_res.status_code == 200
         token = verify_res.json()["reset_token"]
@@ -140,19 +155,18 @@ def test_forgot_and_reset_password_flow():
         )
         assert reset_res.status_code == 200
 
+        # Old session token should now be revoked
+        assert client.get("/api/auth/verify", headers={"Authorization": f"Bearer {old_token}"}).status_code == 401
+
         login_res = client.post(
             "/api/auth/login",
-            json={"email": "dr.jane.doe@pulseguard.ai", "password": "BrandNewSecret2026#"},
+            json={"email": reset_email, "password": "BrandNewSecret2026#"},
         )
         assert login_res.status_code == 200
-        assert login_res.json()["user"]["name"] == "Dr. Jane Doe"
+        assert login_res.json()["user"]["name"] == "Reset Tester"
     finally:
-        # Restore seeded demo password cleanly for subsequent test runs
-        with SessionLocal() as db:
-            jane = db.query(User).filter(User.email == "dr.jane.doe@pulseguard.ai").first()
-            if jane is not None:
-                jane.password_hash = hash_password("PulseGuard2026!")
-                db.commit()
+        OTP_STORE.pop(reset_email, None)
+        _cleanup_user_by_email(reset_email)
 
 
 def test_session_verify_logout_and_expiration():
@@ -193,3 +207,45 @@ def test_session_verify_logout_and_expiration():
     assert logout_res.status_code == 200
     assert logout_res.json()["revoked"] is True
     assert client.get("/api/auth/verify", headers={"Authorization": f"Bearer {login2}"}).status_code == 401
+
+
+def test_login_remember_me_ttl_and_smtp_failure_status(monkeypatch):
+    """Verify remember_me adjusts session TTL (30d vs 24h) and SMTP failure reports status='error'."""
+    now = time.time()
+    long_res = client.post(
+        "/api/auth/login",
+        json={
+            "email": "dr.jane.doe@pulseguard.ai",
+            "password": "PulseGuard2026!",
+            "remember_me": True,
+        },
+    )
+    assert long_res.status_code == 200
+    long_exp = long_res.json()["expires_at"]
+    assert 29 * 86400 <= (long_exp - now) <= 31 * 86400
+
+    short_res = client.post(
+        "/api/auth/login",
+        json={
+            "email": "dr.jane.doe@pulseguard.ai",
+            "password": "PulseGuard2026!",
+            "remember_me": False,
+        },
+    )
+    assert short_res.status_code == 200
+    short_exp = short_res.json()["expires_at"]
+    assert 23 * 3600 <= (short_exp - now) <= 25 * 3600
+
+    import app.routes.auth as auth_routes
+
+    monkeypatch.setattr(
+        auth_routes,
+        "send_otp_email",
+        lambda to_email, otp: {"sent": False, "mode": "smtp_error", "message": "SMTP connection refused"},
+    )
+    forgot_fail = client.post("/api/auth/forgot-password", json={"email": "dr.jane.doe@pulseguard.ai"})
+    assert forgot_fail.status_code == 200
+    body = forgot_fail.json()
+    assert body["sent"] is False
+    assert body["status"] == "error"
+    assert "SMTP" in body["message"]

@@ -21,14 +21,26 @@ from typing import Any, Dict, Optional
 import cv2
 import numpy as np
 from PIL import Image
-import torch
-from torchvision import transforms
-import timm
-from safetensors.torch import load_file
 
 from app.services.face_service import face_service
 
 logger = logging.getLogger("pulseguard.deepfake_service")
+
+try:
+    import torch
+    from torchvision import transforms
+    import timm
+    from safetensors.torch import load_file
+    TORCH_AVAILABLE = True
+    TORCH_IMPORT_ERROR: Optional[str] = None
+except Exception as exc:  # pragma: no cover - environment DLL/import fallback
+    torch = None  # type: ignore[assignment]
+    transforms = None  # type: ignore[assignment]
+    timm = None  # type: ignore[assignment]
+    load_file = None  # type: ignore[assignment]
+    TORCH_AVAILABLE = False
+    TORCH_IMPORT_ERROR = str(exc)
+    logger.warning("PyTorch/timm unavailable for Deepfake CNN service: %s", exc)
 
 MODEL_NAME = "EfficientNet-B4 (Fealtyy/deepfake-detector-efficientnet-b4)"
 INPUT_SIZE = 224
@@ -37,23 +49,179 @@ IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
 
+if TORCH_AVAILABLE:
+    pass
+else:
+    from safetensors.numpy import load_file as load_file_np
+
+    def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+        return (1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))).astype(np.float32)
+
+    def _silu_inplace(x: np.ndarray) -> np.ndarray:
+        sig = 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
+        x *= sig.astype(np.float32, copy=False)
+        return x
+
+    def _fuse_bn_conv(tensors: dict, conv_w_key: str, bn_prefix: str, eps: float = 1e-5) -> tuple[np.ndarray, np.ndarray]:
+        w = np.asarray(tensors[conv_w_key], dtype=np.float32)
+        gamma = np.asarray(tensors[f"{bn_prefix}.weight"], dtype=np.float32)
+        beta = np.asarray(tensors[f"{bn_prefix}.bias"], dtype=np.float32)
+        mean = np.asarray(tensors[f"{bn_prefix}.running_mean"], dtype=np.float32)
+        var = np.asarray(tensors[f"{bn_prefix}.running_var"], dtype=np.float32)
+        scale = gamma / np.sqrt(var + eps)
+        w_fused = w * scale[:, None, None, None]
+        b_fused = -mean * scale + beta
+        return np.ascontiguousarray(w_fused, dtype=np.float32), np.ascontiguousarray(b_fused, dtype=np.float32)
+
+    def _dwconv_hwc(x: np.ndarray, w_k_c: np.ndarray, b_c: np.ndarray, stride: int) -> np.ndarray:
+        h_in, w_in, c = x.shape
+        kh, kw, _ = w_k_c.shape
+        pad = kh // 2
+        h_out = (h_in + 2 * pad - kh) // stride + 1
+        w_out = (w_in + 2 * pad - kw) // stride + 1
+        xp = np.pad(x, ((pad, pad), (pad, pad), (0, 0)), mode="constant") if pad else x
+        out = np.broadcast_to(b_c, (h_out, w_out, c)).copy()
+        h_end = h_out * stride
+        w_end = w_out * stride
+        for ky in range(kh):
+            for kx in range(kw):
+                out += xp[ky : ky + h_end : stride, kx : kx + w_end : stride, :] * w_k_c[ky, kx]
+        return out
+
+    def _pwconv_hwc(x: np.ndarray, w_t: np.ndarray, b: np.ndarray) -> np.ndarray:
+        h, w, c_in = x.shape
+        out = x.reshape(h * w, c_in) @ w_t
+        out += b
+        return out.reshape(h, w, w_t.shape[1])
+
+    class NumpyEfficientNetB4:
+        """Pure-NumPy timm efficientnet_b4 (num_classes=2) in channels-last HWC layout."""
+
+        # Exact timm efficientnet_b4 stage layout: (stage_idx, num_blocks, is_ir, first_stride)
+        _STAGES = (
+            (0, 2, False, 1),
+            (1, 4, True, 2),
+            (2, 4, True, 2),
+            (3, 6, True, 2),
+            (4, 6, True, 1),
+            (5, 8, True, 2),
+            (6, 2, True, 1),
+        )
+
+        def __init__(self, weights_path: str):
+            tensors = load_file_np(weights_path)
+            self.parameters_count = int(sum(int(v.size) for v in tensors.values()))
+
+            # Stem: Conv2d(3, 48, k=3, s=2, p=1) + bn1
+            sw, sb = _fuse_bn_conv(tensors, "conv_stem.weight", "bn1")
+            # Rearrange (48, 3, 3, 3) -> (3*3*3, 48) matching HWC im2col order (ky, kx, c_in)
+            self.stem_w = np.ascontiguousarray(np.transpose(sw, (2, 3, 1, 0)).reshape(-1, sw.shape[0]), dtype=np.float32)
+            self.stem_b = sb
+
+            self.blocks = []
+            for stage_idx, num_blocks, is_ir, first_stride in self._STAGES:
+                for blk_idx in range(num_blocks):
+                    p = f"blocks.{stage_idx}.{blk_idx}"
+                    stride = first_stride if blk_idx == 0 else 1
+                    has_skip = blk_idx > 0
+                    se_w1 = np.ascontiguousarray(tensors[f"{p}.se.conv_reduce.weight"][:, :, 0, 0].T, dtype=np.float32)
+                    se_b1 = np.ascontiguousarray(tensors[f"{p}.se.conv_reduce.bias"], dtype=np.float32)
+                    se_w2 = np.ascontiguousarray(tensors[f"{p}.se.conv_expand.weight"][:, :, 0, 0].T, dtype=np.float32)
+                    se_b2 = np.ascontiguousarray(tensors[f"{p}.se.conv_expand.bias"], dtype=np.float32)
+
+                    if not is_ir:
+                        dw_w, dw_b = _fuse_bn_conv(tensors, f"{p}.conv_dw.weight", f"{p}.bn1")
+                        dw_k_c = np.ascontiguousarray(np.transpose(dw_w[:, 0, :, :], (1, 2, 0)), dtype=np.float32)
+                        pw_w, pw_b = _fuse_bn_conv(tensors, f"{p}.conv_pw.weight", f"{p}.bn2")
+                        pw_t = np.ascontiguousarray(pw_w[:, :, 0, 0].T, dtype=np.float32)
+                        self.blocks.append({
+                            "is_ir": False, "stride": stride, "has_skip": has_skip,
+                            "dw_w": dw_k_c, "dw_b": dw_b,
+                            "se": (se_w1, se_b1, se_w2, se_b2),
+                            "pw_w": pw_t, "pw_b": pw_b,
+                        })
+                    else:
+                        pw_w, pw_b = _fuse_bn_conv(tensors, f"{p}.conv_pw.weight", f"{p}.bn1")
+                        pw_t = np.ascontiguousarray(pw_w[:, :, 0, 0].T, dtype=np.float32)
+                        dw_w, dw_b = _fuse_bn_conv(tensors, f"{p}.conv_dw.weight", f"{p}.bn2")
+                        dw_k_c = np.ascontiguousarray(np.transpose(dw_w[:, 0, :, :], (1, 2, 0)), dtype=np.float32)
+                        pwl_w, pwl_b = _fuse_bn_conv(tensors, f"{p}.conv_pwl.weight", f"{p}.bn3")
+                        pwl_t = np.ascontiguousarray(pwl_w[:, :, 0, 0].T, dtype=np.float32)
+                        self.blocks.append({
+                            "is_ir": True, "stride": stride, "has_skip": has_skip,
+                            "pw_w": pw_t, "pw_b": pw_b,
+                            "dw_w": dw_k_c, "dw_b": dw_b,
+                            "se": (se_w1, se_b1, se_w2, se_b2),
+                            "pwl_w": pwl_t, "pwl_b": pwl_b,
+                        })
+
+            hw, hb = _fuse_bn_conv(tensors, "conv_head.weight", "bn2")
+            self.head_w = np.ascontiguousarray(hw[:, :, 0, 0].T, dtype=np.float32)
+            self.head_b = hb
+            self.cls_w = np.ascontiguousarray(tensors["classifier.weight"].T, dtype=np.float32)
+            self.cls_b = np.ascontiguousarray(tensors["classifier.bias"], dtype=np.float32)
+
+        def forward(self, x_hwc: np.ndarray) -> np.ndarray:
+            """Forward pass on normalized RGB image (224, 224, 3) -> logits (2,)."""
+            # Stem 3x3 stride 2 pad 1
+            h_in, w_in, c_in = x_hwc.shape
+            xp = np.pad(x_hwc, ((1, 1), (1, 1), (0, 0)), mode="constant")
+            h_out = (h_in + 2 - 3) // 2 + 1
+            w_out = (w_in + 2 - 3) // 2 + 1
+            cols = np.empty((h_out, w_out, 3, 3, c_in), dtype=np.float32)
+            for ky in range(3):
+                for kx in range(3):
+                    cols[:, :, ky, kx, :] = xp[ky : ky + h_out * 2 : 2, kx : kx + w_out * 2 : 2, :]
+            x = cols.reshape(h_out * w_out, 9 * c_in) @ self.stem_w + self.stem_b
+            x = _silu_inplace(x.reshape(h_out, w_out, -1))
+
+            for blk in self.blocks:
+                residual = x if blk["has_skip"] else None
+                if blk["is_ir"]:
+                    h = _silu_inplace(_pwconv_hwc(x, blk["pw_w"], blk["pw_b"]))
+                    h = _silu_inplace(_dwconv_hwc(h, blk["dw_w"], blk["dw_b"], blk["stride"]))
+                    w1, b1, w2, b2 = blk["se"]
+                    g = _silu_inplace(h.mean(axis=(0, 1)) @ w1 + b1)
+                    g = _sigmoid_np(g @ w2 + b2)
+                    h *= g[None, None, :]
+                    h = _pwconv_hwc(h, blk["pwl_w"], blk["pwl_b"])
+                else:
+                    h = _silu_inplace(_dwconv_hwc(x, blk["dw_w"], blk["dw_b"], blk["stride"]))
+                    w1, b1, w2, b2 = blk["se"]
+                    g = _silu_inplace(h.mean(axis=(0, 1)) @ w1 + b1)
+                    g = _sigmoid_np(g @ w2 + b2)
+                    h *= g[None, None, :]
+                    h = _pwconv_hwc(h, blk["pw_w"], blk["pw_b"])
+                if residual is not None:
+                    h += residual
+                x = h
+
+            x = _silu_inplace(_pwconv_hwc(x, self.head_w, self.head_b))
+            feat = x.mean(axis=(0, 1))
+            return (feat @ self.cls_w + self.cls_b).astype(np.float32)
+
+
 class DeepfakeDetectionService:
     """Production CNN service for single-frame facial deepfake screening."""
 
     def __init__(self, checkpoint_path: Optional[str] = None):
         self._explicit_checkpoint_path = checkpoint_path
         self.checkpoint_path: Optional[str] = None
-        self.model: Optional[torch.nn.Module] = None
-        self.device = torch.device("cpu")
+        self.model: Optional[Any] = None
+        self.device = torch.device("cpu") if TORCH_AVAILABLE else None
         self.is_initialized: bool = False
         self.status: str = "uninitialized"
         self.model_metadata: Dict[str, Any] = {}
         self._lock = threading.Lock()
-        self._preprocess = transforms.Compose([
-            transforms.Resize((INPUT_SIZE, INPUT_SIZE)),
-            transforms.ToTensor(),
-            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        ])
+        self._preprocess = (
+            transforms.Compose([
+                transforms.Resize((INPUT_SIZE, INPUT_SIZE)),
+                transforms.ToTensor(),
+                transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+            ])
+            if TORCH_AVAILABLE
+            else None
+        )
 
     def _resolve_checkpoint_path(self, checkpoint_path: Optional[str] = None) -> Optional[str]:
         """Locate the local pretrained checkpoint without falling back to random weights."""
@@ -89,12 +257,21 @@ class DeepfakeDetectionService:
 
             try:
                 t0 = time.perf_counter()
-                logger.info("Loading EfficientNet-B4 deepfake weights from: %s", resolved)
-                model = timm.create_model("efficientnet_b4", pretrained=False, num_classes=2)
-                state_dict = load_file(resolved, device="cpu")
-                model.load_state_dict(state_dict, strict=True)
-                model.to(self.device)
-                model.eval()
+                logger.info(
+                    "Loading EfficientNet-B4 deepfake weights from: %s (backend=%s)",
+                    resolved,
+                    "torch" if TORCH_AVAILABLE else "numpy",
+                )
+                if TORCH_AVAILABLE:
+                    model = timm.create_model("efficientnet_b4", pretrained=False, num_classes=2)
+                    state_dict = load_file(resolved, device="cpu")
+                    model.load_state_dict(state_dict, strict=True)
+                    model.to(self.device)
+                    model.eval()
+                    param_count = sum(p.numel() for p in model.parameters())
+                else:
+                    model = NumpyEfficientNetB4(resolved)
+                    param_count = model.parameters_count
 
                 load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 self.model = model
@@ -105,17 +282,19 @@ class DeepfakeDetectionService:
                     "architecture": "timm/efficientnet_b4",
                     "source": "Fealtyy/deepfake-detector-efficientnet-b4",
                     "license": "MIT",
+                    "runtime": "torch" if TORCH_AVAILABLE else "numpy",
                     "num_classes": 2,
                     "class_mapping": {"0": "real", "1": "fake"},
                     "input_size": [INPUT_SIZE, INPUT_SIZE],
-                    "parameters": sum(p.numel() for p in model.parameters()),
+                    "parameters": param_count,
                     "checkpoint_bytes": os.path.getsize(resolved),
                     "load_time_ms": load_ms,
                 }
                 logger.info(
-                    "EfficientNet-B4 deepfake CNN loaded successfully in %.1f ms (%d params).",
+                    "EfficientNet-B4 deepfake CNN loaded successfully in %.1f ms (%d params, %s).",
                     load_ms,
                     self.model_metadata["parameters"],
+                    self.model_metadata["runtime"],
                 )
                 return True
             except Exception as exc:
@@ -274,16 +453,28 @@ class DeepfakeDetectionService:
         try:
             face_rgb = cv2.cvtColor(face_crop_bgr, cv2.COLOR_BGR2RGB)
             pil_img = Image.fromarray(face_rgb)
-            input_tensor = self._preprocess(pil_img).unsqueeze(0).to(self.device)
 
-            # 3. CPU forward pass
-            with self._lock:
-                with torch.inference_mode():
-                    logits = self.model(input_tensor)
-                    probs = torch.softmax(logits, dim=1)[0]
-
-            real_prob = float(probs[0].item())
-            fake_prob = float(probs[1].item())
+            if TORCH_AVAILABLE:
+                input_tensor = self._preprocess(pil_img).unsqueeze(0).to(self.device)
+                with self._lock:
+                    with torch.inference_mode():
+                        logits = self.model(input_tensor)
+                        probs = torch.softmax(logits, dim=1)[0]
+                real_prob = float(probs[0].item())
+                fake_prob = float(probs[1].item())
+            else:
+                resized = pil_img.resize((INPUT_SIZE, INPUT_SIZE), Image.BILINEAR)
+                arr = np.asarray(resized, dtype=np.float32) / 255.0
+                mean = np.asarray(IMAGENET_MEAN, dtype=np.float32)[None, None, :]
+                std = np.asarray(IMAGENET_STD, dtype=np.float32)[None, None, :]
+                norm_hwc = (arr - mean) / std
+                with self._lock:
+                    logits_np = self.model.forward(norm_hwc)
+                shifted = logits_np - float(np.max(logits_np))
+                exps = np.exp(shifted)
+                probs_np = exps / float(np.sum(exps))
+                real_prob = float(probs_np[0])
+                fake_prob = float(probs_np[1])
         except Exception as exc:
             logger.exception("Error during EfficientNet-B4 inference: %s", exc)
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0

@@ -7,7 +7,7 @@ Covers:
 4. One isolated unusual CNN/sync event -> remains LOW RISK (single-frame guard)
 5. Repeated unusual events -> escalates to MEDIUM RISK with explanation & duration
 6. Multiple strong independent indicators -> HIGH RISK
-7. Lip-audio mismatch, extended head rotation, extended look-away events
+7. Lip-audio mismatch and extended head rotation events
 8. Risk category transition tracking (`risk_changed`) & deduplication
 9. GET /api/risk/latest/{session_id} and POST /api/risk/reset
 """
@@ -36,7 +36,6 @@ def _normal_payload(session_id="risk-test", participant_id="cand-1", ts=1000.0):
         "deepfake_cnn": {"status": "success", "prediction": "Potentially Real", "real_probability": 0.94, "fake_probability": 0.06, "confidence": 0.94, "confidence_calibrated": False, "analyzed_at_ms": ts},
         "head_rotation": {"head_movement_state": "Steady Frontal Pose", "extreme_head_turn_frames": 0},
         "lip_audio_sync": {"status": "success", "lip_tracking_status": "Normal", "audio_video_sync_status": "Normal", "mouth_activity_state": "Speaking / Active", "av_correlation": 0.65, "estimated_av_offset_ms": 50.0, "confidence": 0.85, "window_duration_ms": 2000.0, "timestamp_ms": ts},
-        "eye_gaze": {"status": "success", "gaze_tracking_status": "Normal", "current_gaze_direction": "Toward Camera", "look_away_duration_ms": 0.0, "look_away_percentage": 0.0, "confidence": 0.82, "timestamp_ms": ts},
         "temporal_analysis": {"status": "success", "temporal_status": "Consistent", "tracking_continuity": {"status": "Stable", "face_presence_ratio": 1.0}, "facial_behaviour": {"head_movement_state": "Steady Frontal Pose", "landmark_jitter_iod": 0.01}, "detected_inconsistencies": [], "face_frames_evaluated": 8},
     }
 
@@ -60,7 +59,7 @@ def test_risk_all_normal_returns_low_risk():
     assert 0 <= d["risk_score_pct"] <= 32
     assert d["assessment_status"] == "ready"
     assert d["event_count"] == 0
-    assert len(d["module_status"]) == 8
+    assert len(d["module_status"]) == 7
     assert len(d["analysis_summary"]["normal_observations"]) >= 5
 
 
@@ -135,23 +134,21 @@ def test_risk_isolated_vs_repeated_cnn_and_multi_indicator_escalation():
 
 
 def test_risk_deduplication_and_behavioural_events():
-    """Verify A/V mismatch isn't double-counted by temporal and extended look-away/head-rotation escalate cleanly."""
+    """Verify A/V mismatch isn't double-counted by temporal and extended head-rotation escalates cleanly."""
     sid = "test-behav"
     client.post("/api/risk/reset", json={"session_id": sid})
 
-    # Extended looking-away (6.0s) + Extended head rotation (5.0s) -> MEDIUM RISK, 2 distinct events
+    # Extended head rotation (5.0s) + Lip-audio mismatch -> MEDIUM RISK, 2 distinct events
     p = _normal_payload(sid, ts=1000.0)
-    p["eye_gaze"] = {"status": "success", "gaze_tracking_status": "Normal", "current_gaze_direction": "Left", "look_away_duration_ms": 6200.0, "look_away_percentage": 68.0, "confidence": 0.82, "timestamp_ms": 1000.0}
     p["head_rotation"] = {"head_movement_state": "Natural Head Motion", "extreme_head_turn_frames": 4, "extended_rotation_ms": 5200.0}
-    # Temporal echoes both A/V and gaze wording — ensure temporal doesn't duplicate
+    # Temporal echoes A/V wording — ensure temporal doesn't duplicate
     p["lip_audio_sync"] = {"status": "success", "lip_tracking_status": "Normal", "audio_video_sync_status": "Possible Inconsistency", "estimated_av_offset_ms": 400.0, "window_duration_ms": 2000.0, "timestamp_ms": 1000.0}
     p["temporal_analysis"] = {"status": "success", "temporal_status": "Inconsistencies Detected", "tracking_continuity": {"status": "Stable"}, "facial_behaviour": {"head_movement_state": "Natural Head Motion"}, "detected_inconsistencies": ["Possible audio-video delay detected (~400 ms)."]}
 
     res = client.post("/api/risk/assess", json=p).json()
-    # Lip-audio mismatch + extended look-away + extended head rotation (still only 1 strong manipulation/sync category, so MEDIUM RISK)
+    # Lip-audio mismatch + extended head rotation (still only 1 strong manipulation/sync category, so MEDIUM RISK)
     assert res["risk_level"] == "MEDIUM RISK"
     cats = [e["category"] for e in res["detected_events"]]
-    assert "extended_look_away" in cats
     assert "extended_head_rotation" in cats
     assert "lip_audio_mismatch" in cats
     assert "temporal_photometric_warp" not in cats  # deduplicated cleanly!
@@ -159,7 +156,7 @@ def test_risk_deduplication_and_behavioural_events():
     # Check GET /api/risk/latest/{session_id} and POST /api/risk/reset
     latest = client.get(f"/api/risk/latest/{sid}").json()
     assert latest["risk_level"] == "MEDIUM RISK"
-    assert len(latest["event_history"]) >= 3
+    assert len(latest["event_history"]) >= 2
 
     reset = client.post("/api/risk/reset", json={"session_id": sid}).json()
     assert reset["status"] == "ok"

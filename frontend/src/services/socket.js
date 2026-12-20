@@ -1,4 +1,5 @@
 import { io } from 'socket.io-client';
+import { getAuthToken } from './api';
 
 // Use explicit Socket.IO signaling URL in production (Vercel -> Render), or local port 3001 in dev
 const ENV_SOCKET_URL = (
@@ -26,7 +27,7 @@ export function getSocket() {
       reconnectionDelay: 1000,
       auth: (cb) => {
         try {
-          cb({ token: localStorage.getItem('pg_auth_token') || '' });
+          cb({ token: getAuthToken() || '' });
         } catch {
           cb({ token: '' });
         }

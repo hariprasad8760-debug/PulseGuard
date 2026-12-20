@@ -89,7 +89,14 @@ function checkBackendModuleReady(backendModules, apiKey, displayName) {
   if (!raw || raw === 'not_implemented') {
     return makeStatusItem(apiKey, displayName, 'grey', 'Not Configured', 'Module disabled on server');
   }
-  if (raw === 'error' || raw === 'missing_weights' || raw === 'model_missing' || raw === 'closed' || raw === 'failed') {
+  if (
+    raw === 'unavailable' ||
+    raw === 'error' ||
+    raw === 'missing_weights' ||
+    raw === 'model_missing' ||
+    raw === 'closed' ||
+    raw === 'failed'
+  ) {
     return makeStatusItem(apiKey, displayName, 'red', 'Unavailable', `Backend: ${raw.replace('_', ' ')}`);
   }
   if (raw === 'uninitialized' || raw === 'initializing') {
@@ -121,7 +128,7 @@ function resolveRemoteModuleStatus(key, name, displayedRisk) {
 
 /**
  * Resolves AI Security Dashboard module statuses from GET /api/status plus live pipeline telemetry.
- * Note: Eye gaze & speaker voice monitoring are strictly separated into pre-interview verification and bottom popup alerts.
+ * Note: Speaker voice monitoring is strictly separated into pre-interview verification and bottom popup alerts.
  */
 export function resolveAllModuleStatuses({
   backendState,
@@ -418,8 +425,10 @@ export default function OverallReviewDashboard({
               <h3 className="text-xs font-extrabold uppercase tracking-[0.14em] text-white">
                 OVERALL REVIEW
               </h3>
-              {peerRiskList.length > 0 && displayedTargetLabel && (
-                <p className="text-[10px] text-slate-400 truncate">{displayedTargetLabel}</p>
+              {displayedTargetLabel && (
+                <p className="text-[10px] text-slate-400 truncate" data-testid="overall-review-target-label">
+                  {displayedTargetLabel}
+                </p>
               )}
             </div>
           </div>

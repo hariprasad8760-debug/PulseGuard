@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.permissions import verify_room_security_access
+from app.core.permissions import verify_active_analysis_target, verify_room_security_access
 from app.db.models import User
 from app.routes.auth import get_current_user
 from app.schemas.risk import (
@@ -27,7 +27,7 @@ router = APIRouter(prefix="/risk", tags=["Unified AI Risk Assessment"])
     summary="Evaluate Unified AI Risk Assessment",
     description=(
         "Correlates real outputs from Face Detection, Facial Landmarks, PhysNet rPPG, "
-        "Deepfake CNN, Head Rotation, Lip-Audio Sync, Eye Gaze, and Temporal Analysis into "
+        "Deepfake CNN, Head Rotation, Lip-Audio Sync, and Temporal Analysis into "
         "explainable screening categories without fabricating missing results."
     ),
 )
@@ -44,6 +44,7 @@ async def assess_risk(
         )
 
     verify_room_security_access(db, current_user, payload.session_id)
+    verify_active_analysis_target(db, payload.session_id, payload.participant_id)
 
     result = await asyncio.to_thread(
         risk_assessment_service.assess,

@@ -21,7 +21,6 @@ def test_status_endpoint():
     assert modules["deepfake_detection"] in ("ready", "uninitialized", "missing_weights", "error")
     assert modules["temporal_analysis"] in ("ready", "active", "not_implemented")
     assert modules["lip_analysis"] in ("ready", "not_implemented")
-    assert modules["eye_gaze"] in ("ready", "not_implemented")
     assert modules["risk_assessment"] in ("ready", "not_implemented")
 
 

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.permissions import verify_room_security_access
+from app.core.permissions import verify_active_analysis_target, verify_room_security_access
 from app.db.models import User
 from app.routes.auth import get_current_user
 from app.schemas.temporal import (
@@ -39,6 +39,7 @@ async def analyze_temporal(
 ) -> TemporalAnalyzeResponse:
     """Performs bounded sliding-window temporal and behavioural consistency analysis."""
     verify_room_security_access(db, current_user, payload.session_id)
+    verify_active_analysis_target(db, payload.session_id, payload.participant_id)
     if not payload.frames or len(payload.frames) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -62,7 +63,6 @@ async def analyze_temporal(
         latest_rppg=payload.latest_rppg,
         latest_deepfake=payload.latest_deepfake,
         latest_lip=payload.latest_lip,
-        latest_gaze=payload.latest_gaze,
     )
     return TemporalAnalyzeResponse(**result)
 

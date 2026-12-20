@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Header from './components/Header';
 import Footer from './components/Footer';
 import HomePage from './pages/HomePage';
@@ -13,18 +13,116 @@ import InterviewHistoryDashboard from './components/InterviewHistoryDashboard';
 import { getCurrentUser, logoutUser, verifyAuthSession, leaveRoomRecord, ALL_ANALYSIS_KEYS } from './services/api';
 import { refreshSocketAuth } from './services/socket';
 
+const PAGE_TO_PATH = {
+  home: '/',
+  dashboard: '/dashboard',
+  'how-it-works': '/how-it-works',
+  about: '/about',
+  security: '/security',
+  settings: '/settings',
+  login: '/login',
+  register: '/register'
+};
+
+const PATH_TO_PAGE = {
+  '/': 'home',
+  '/home': 'home',
+  '/dashboard': 'dashboard',
+  '/how-it-works': 'how-it-works',
+  '/about': 'about',
+  '/security': 'security',
+  '/settings': 'settings',
+  '/login': 'login',
+  '/signin': 'login',
+  '/register': 'register',
+  '/signup': 'register'
+};
+
+function resolveInitialPage() {
+  if (typeof window === 'undefined') return 'home';
+  const normalized = window.location.pathname.replace(/\/+$/, '') || '/';
+  return PATH_TO_PAGE[normalized] || 'home';
+}
+
+function pushPageUrl(pageId, replace = false) {
+  if (typeof window === 'undefined') return;
+  const targetPath = PAGE_TO_PATH[pageId] || '/';
+  if (window.location.pathname === targetPath) return;
+  if (replace) {
+    window.history.replaceState({ page: pageId }, '', targetPath);
+  } else {
+    window.history.pushState({ page: pageId }, '', targetPath);
+  }
+}
+
 export default function App() {
-  const [currentPage, setCurrentPage] = useState('home'); // 'home' | 'security' | 'how-it-works' | 'about' | 'settings' | 'login' | 'register'
+  const [currentUser, setCurrentUser] = useState(() => getCurrentUser());
+  const [currentPage, setCurrentPage] = useState(() => {
+    const initial = resolveInitialPage();
+    const user = getCurrentUser();
+    if (user && (initial === 'login' || initial === 'register')) return 'home';
+    if (!user && initial === 'dashboard') return 'login';
+    return initial;
+  });
   const [currentScreen, setCurrentScreen] = useState('page'); // 'page' | 'verification' | 'call'
   const [roomData, setRoomData] = useState(null); // { roomCode, userName, isHost }
   const [preVerifiedStream, setPreVerifiedStream] = useState(null);
-  
-  // Authenticated user state (null = Guest Participant mode)
-  const [currentUser, setCurrentUser] = useState(() => getCurrentUser());
   const [sessionExpiredNotice, setSessionExpiredNotice] = useState(false);
+  const [roomNotice, setRoomNotice] = useState(null);
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   // Post-login black splash intro overlay (< 4s total transition)
   const [showPostLoginSplash, setShowPostLoginSplash] = useState(false);
+  const postLoginTargetRef = useRef(
+    typeof window !== 'undefined' && !getCurrentUser() && resolveInitialPage() === 'dashboard'
+      ? 'dashboard'
+      : null
+  );
+
+  // Keep browser URL aligned with initial auth guard & listen to Back/Forward navigation
+  useEffect(() => {
+    pushPageUrl(currentPage, true);
+    const handlePopState = () => {
+      if (currentScreen !== 'page') return;
+      const next = resolveInitialPage();
+      const user = getCurrentUser();
+      if (user && (next === 'login' || next === 'register')) {
+        setCurrentPage('home');
+        pushPageUrl('home', true);
+      } else if (!user && next === 'dashboard') {
+        postLoginTargetRef.current = 'dashboard';
+        setCurrentPage('login');
+        pushPageUrl('login', true);
+      } else {
+        setCurrentPage(next);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentScreen]);
+
+  // Sync login/logout across browser tabs (localStorage sessions)
+  useEffect(() => {
+    const handleStorage = (e) => {
+      if (e.key && !e.key.startsWith('pg_')) return;
+      if (e.key === 'pg_theme') {
+        setTheme(e.newValue === 'dark' ? 'dark' : 'light');
+        return;
+      }
+      const nextUser = getCurrentUser();
+      setCurrentUser(nextUser);
+      refreshSocketAuth();
+      if (!nextUser) {
+        setRoomData(null);
+        setCurrentScreen('page');
+        setCurrentPage((prev) => (prev === 'dashboard' ? 'login' : prev));
+      } else {
+        setCurrentPage((prev) => (prev === 'login' || prev === 'register' ? 'home' : prev));
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   // Validate active session against backend /api/auth/verify on startup and periodically
   useEffect(() => {
@@ -38,6 +136,7 @@ export default function App() {
         setSessionExpiredNotice(Boolean(res.expired));
         setRoomData(null);
         setCurrentScreen('page');
+        setCurrentPage((prev) => (prev === 'dashboard' ? 'login' : prev));
         refreshSocketAuth();
       }
     };
@@ -66,11 +165,26 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
+  const navigateToPage = useCallback((pageId, replace = false) => {
+    const user = getCurrentUser();
+    let target = pageId;
+    if (user && (pageId === 'login' || pageId === 'register')) {
+      target = 'home';
+    } else if (!user && pageId === 'dashboard') {
+      postLoginTargetRef.current = 'dashboard';
+      target = 'login';
+    }
+    setCurrentPage(target);
+    pushPageUrl(target, replace);
+  }, []);
+
   const handleEnterRoom = (data) => {
     if (!getCurrentUser()) {
-      setCurrentPage('login');
+      postLoginTargetRef.current = 'secure-room';
+      navigateToPage('login');
       return;
     }
+    setRoomNotice(null);
     setPreVerifiedStream(null);
     const roomMode = data?.roomMode === 'normal' ? 'normal' : 'interview';
     const enabledAnalyses =
@@ -90,10 +204,10 @@ export default function App() {
     const needsPreVerification =
       !normalizedRoom.isHost &&
       roomMode === 'interview' &&
-      (enabledAnalyses.includes('eye') || enabledAnalyses.includes('voice'));
+      enabledAnalyses.includes('voice');
 
     if (needsPreVerification) {
-      // Candidate enters pre-interview verification strictly for selected Eye and/or Voice options
+      // Candidate enters pre-interview verification strictly for Voice Verification
       setCurrentScreen('verification');
     } else {
       setCurrentScreen('call');
@@ -111,18 +225,29 @@ export default function App() {
     setPreVerifiedStream(null);
     setRoomData(null);
     setCurrentScreen('page');
-    setCurrentPage('home');
+    navigateToPage('home');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleLeaveCall = async () => {
+  const handleLeaveCall = async (leaveMeta = null) => {
     const activeRoom = roomData;
     setRoomData(null);
     setPreVerifiedStream(null);
     setCurrentScreen('page');
-    setCurrentPage('home');
-    if (activeRoom?.roomCode) {
-      await leaveRoomRecord({ roomCode: activeRoom.roomCode, endRoom: activeRoom.isHost });
+    navigateToPage('home');
+    if (leaveMeta?.removalNotice) {
+      setRoomNotice({
+        type: leaveMeta.action === 'block' ? 'block' : 'kick',
+        message: leaveMeta.removalNotice
+      });
+    }
+    if (activeRoom?.roomCode && !leaveMeta?.removedByHost) {
+      await leaveRoomRecord({
+        roomCode: activeRoom.roomCode,
+        endRoom: Boolean(activeRoom.isHost),
+        participantId: leaveMeta?.participantId || activeRoom.participantId || null,
+        clientSessionId: activeRoom.clientSessionId || null
+      });
     }
     setHistoryRefreshKey((prev) => prev + 1);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -133,31 +258,57 @@ export default function App() {
       const confirmLeave = window.confirm('You are in an active video call. Are you sure you want to leave the room?');
       if (confirmLeave) {
         handleLeaveCall();
-        setCurrentPage(pageId);
+        navigateToPage(pageId);
       }
     } else {
-      setCurrentPage(pageId);
+      navigateToPage(pageId);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
+
+  const handleRequireAuth = (pageId, intent = null) => {
+    if (intent === 'create' || intent === 'join') {
+      postLoginTargetRef.current = 'secure-room';
+    }
+    handleNavigate(pageId);
+  };
+
+  const handleSplashComplete = useCallback(() => {
+    setShowPostLoginSplash(false);
+    const target = postLoginTargetRef.current;
+    postLoginTargetRef.current = null;
+    if (target === 'secure-room') {
+      setTimeout(() => {
+        const el = document.getElementById('secure-room');
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    }
+  }, []);
 
   const handleLoginSuccess = (userData) => {
     setSessionExpiredNotice(false);
     setShowPostLoginSplash(true);
     setCurrentUser(userData);
-    setCurrentPage('home');
+    const targetPage = postLoginTargetRef.current === 'dashboard' ? 'dashboard' : 'home';
+    if (targetPage === 'dashboard') {
+      postLoginTargetRef.current = null;
+    }
+    setCurrentPage(targetPage);
+    pushPageUrl(targetPage, true);
     refreshSocketAuth();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   const handleLogout = () => {
     setShowPostLoginSplash(false);
     setSessionExpiredNotice(false);
+    postLoginTargetRef.current = null;
     logoutUser();
     setCurrentUser(null);
     setRoomData(null);
     setCurrentScreen('page');
     setCurrentPage('home');
+    pushPageUrl('home', true);
     refreshSocketAuth();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -168,6 +319,7 @@ export default function App() {
     setSessionExpiredNotice(Boolean(expired));
     setRoomData(null);
     setCurrentScreen('page');
+    setCurrentPage((prev) => (prev === 'dashboard' ? 'login' : prev));
     refreshSocketAuth();
   };
 
@@ -182,27 +334,38 @@ export default function App() {
       <LoginPage
         initialMode={currentPage === 'register' ? 'signup' : 'signin'}
         onLoginSuccess={handleLoginSuccess}
-        onBackToHome={() => handleNavigate('home')}
+        onBackToHome={() => {
+          postLoginTargetRef.current = null;
+          handleNavigate('home');
+        }}
         theme={theme}
         onToggleTheme={handleToggleTheme}
+        sessionExpiredNotice={sessionExpiredNotice}
       />
     );
   }
+
+  const effectivePage =
+    currentUser && (currentPage === 'login' || currentPage === 'register')
+      ? 'home'
+      : !currentUser && currentPage === 'dashboard'
+      ? 'home'
+      : currentPage;
 
   return (
     <div className={`${
       isInCall ? 'h-screen w-screen overflow-hidden bg-slate-950' : 'min-h-screen bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-200'
     } flex flex-col selection:bg-deepsea-100 selection:text-deepsea-900 font-sans`}>
 
-      {/* Post-Login Black Intro Splash Overlay (< 4s reveal into Home screen) */}
+      {/* Post-Login Black Intro Splash Overlay (< 4s reveal into target screen) */}
       {showPostLoginSplash && (
-        <PostLoginSplash onComplete={() => setShowPostLoginSplash(false)} />
+        <PostLoginSplash onComplete={handleSplashComplete} />
       )}
 
       {/* Global Navigation Header — hidden during video call and pre-interview verification */}
       {!hideChrome && (
         <Header
-          currentPage={currentPage}
+          currentPage={effectivePage}
           onNavigate={handleNavigate}
           theme={theme}
           onToggleTheme={handleToggleTheme}
@@ -230,18 +393,21 @@ export default function App() {
           />
         ) : (
           <>
-            {currentPage === 'home' && (
+            {effectivePage === 'home' && (
               <HomePage
                 onEnterRoom={handleEnterRoom}
                 currentUser={currentUser}
-                onRequireLogin={() => handleNavigate('login')}
-                onRequireRegister={() => handleNavigate('register')}
+                onRequireLogin={(intent) => handleRequireAuth('login', intent)}
+                onRequireRegister={(intent) => handleRequireAuth('register', intent)}
                 onSessionExpired={handleSessionExpired}
                 sessionExpiredNotice={sessionExpiredNotice}
+                onDismissSessionNotice={() => setSessionExpiredNotice(false)}
+                roomNotice={roomNotice}
+                onDismissRoomNotice={() => setRoomNotice(null)}
                 historyRefreshKey={historyRefreshKey}
               />
             )}
-            {currentPage === 'dashboard' && currentUser && (
+            {effectivePage === 'dashboard' && currentUser && (
               <div className="flex-1 flex flex-col bg-white dark:bg-slate-950">
                 <section className="border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-950 py-10">
                   <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -269,21 +435,21 @@ export default function App() {
                 />
               </div>
             )}
-            {currentPage === 'how-it-works' && (
+            {effectivePage === 'how-it-works' && (
               <HowItWorksPage onNavigate={handleNavigate} />
             )}
-            {(currentPage === 'about' || currentPage === 'security') && (
+            {(effectivePage === 'about' || effectivePage === 'security') && (
               <AboutPage />
             )}
-            {currentPage === 'settings' && (
-              <SettingsPage theme={theme} onToggleTheme={handleToggleTheme} />
+            {effectivePage === 'settings' && (
+              <SettingsPage currentUser={currentUser} theme={theme} onToggleTheme={handleToggleTheme} />
             )}
           </>
         )}
       </main>
 
       {/* Footer — hidden during call and pre-interview verification */}
-      {!hideChrome && <Footer onNavigate={handleNavigate} />}
+      {!hideChrome && <Footer currentUser={currentUser} onNavigate={handleNavigate} />}
     </div>
   );
 }

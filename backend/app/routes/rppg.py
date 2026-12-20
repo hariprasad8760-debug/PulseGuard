@@ -1,10 +1,11 @@
 """PulseGuard AI - rPPG Analysis API Route."""
+import asyncio
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.permissions import verify_room_security_access
+from app.core.permissions import verify_active_analysis_target, verify_room_security_access
 from app.db.models import User
 from app.routes.auth import get_current_user
 from app.schemas.rppg import RPPGAnalyzeRequest, RPPGAnalyzeResponse
@@ -29,6 +30,7 @@ async def analyze_rppg(
 ) -> RPPGAnalyzeResponse:
     """Estimates pulse and physiological parameters from a sequence of face frames."""
     verify_room_security_access(db, current_user, payload.session_id)
+    verify_active_analysis_target(db, payload.session_id, payload.participant_id)
     if not payload.frames or len(payload.frames) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -48,11 +50,12 @@ async def analyze_rppg(
         timestamps = None
     bounding_boxes = [f.bounding_box for f in payload.frames]
 
-    result = rppg_service.analyze_sequence(
-        frame_base64_list=b64_list,
-        client_fps=payload.fps,
-        timestamps_ms=timestamps,
-        bounding_boxes=bounding_boxes
+    result = await asyncio.to_thread(
+        rppg_service.analyze_sequence,
+        b64_list,
+        payload.fps,
+        timestamps,
+        bounding_boxes,
     )
 
     if result.get("status") == "error":

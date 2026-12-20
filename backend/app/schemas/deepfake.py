@@ -14,6 +14,10 @@ class DeepfakeAnalyzeRequest(BaseModel):
         default=None,
         description="Optional room or call identifier"
     )
+    participant_id: Optional[str] = Field(
+        default=None,
+        description="Optional unique participant identifier"
+    )
 
 
 class DeepfakeAnalyzeResponse(BaseModel):

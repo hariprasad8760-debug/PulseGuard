@@ -145,6 +145,31 @@ def init_db(force: bool = False) -> bool:
                     db.execute(
                         text("ALTER TABLE room_participants ADD COLUMN can_view_security TINYINT(1) NOT NULL DEFAULT 0")
                     )
+                if "is_blocked" not in rp_cols:
+                    db.execute(
+                        text("ALTER TABLE room_participants ADD COLUMN is_blocked TINYINT(1) NOT NULL DEFAULT 0")
+                    )
+                if "participant_uid" not in rp_cols:
+                    db.execute(
+                        text("ALTER TABLE room_participants ADD COLUMN participant_uid VARCHAR(48) NULL")
+                    )
+                    db.execute(
+                        text("CREATE INDEX idx_rp_participant_uid ON room_participants (participant_uid)")
+                    )
+                if "client_session_id" not in rp_cols:
+                    db.execute(
+                        text("ALTER TABLE room_participants ADD COLUMN client_session_id VARCHAR(64) NULL")
+                    )
+                    db.execute(
+                        text("CREATE INDEX idx_rp_client_session_id ON room_participants (client_session_id)")
+                    )
+                db.execute(
+                    text(
+                        "UPDATE room_participants "
+                        "SET participant_uid = CONCAT('P-', LPAD(id, 6, '0')) "
+                        "WHERE participant_uid IS NULL OR participant_uid = ''"
+                    )
+                )
                 ir_cols = {c["name"] for c in inspect(engine).get_columns("interview_rooms")}
                 if "room_mode" not in ir_cols:
                     db.execute(

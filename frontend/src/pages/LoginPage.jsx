@@ -17,8 +17,17 @@ import {
   LockKeyhole
 } from 'lucide-react';
 import BrandLogo from '../components/BrandLogo';
-import { API_BASE_URL, saveAuthSession } from '../services/api';
+import {
+  loginUser,
+  registerUser,
+  requestPasswordResetOtp,
+  verifyPasswordResetOtp,
+  resetPasswordWithToken,
+  saveAuthSession
+} from '../services/api';
 import { refreshSocketAuth } from '../services/socket';
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function LoginPage({
   onLoginSuccess,
@@ -26,7 +35,8 @@ export default function LoginPage({
   onBackToHome,
   theme = 'light',
   onToggleTheme,
-  onGuestAccess
+  onGuestAccess,
+  sessionExpiredNotice = false
 }) {
   const [mode, setMode] = useState(initialMode === 'signup' ? 'signup' : 'signin'); // 'signin' | 'signup'
 
@@ -48,6 +58,7 @@ export default function LoginPage({
   const [signUpPassword, setSignUpPassword] = useState('');
   const [signUpConfirmPassword, setSignUpConfirmPassword] = useState('');
   const [showSignUpPassword, setShowSignUpPassword] = useState(false);
+  const [showSignUpConfirmPassword, setShowSignUpConfirmPassword] = useState(false);
   const [agreeTerms, setAgreeTerms] = useState(true);
 
   // Feedback State
@@ -64,12 +75,42 @@ export default function LoginPage({
   const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
   const [resetModalError, setResetModalError] = useState('');
   const [resetModalSuccess, setResetModalSuccess] = useState('');
   // 5-minute countdown (300 seconds)
   const [otpTimer, setOtpTimer] = useState(0);
   const timerRef = useRef(null);
+  const redirectTimeoutRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (redirectTimeoutRef.current) clearTimeout(redirectTimeoutRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!forgotPasswordOpen) return undefined;
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') {
+        setForgotPasswordOpen(false);
+        setResetStep('email');
+        setResetEmail('');
+        setOtpValue('');
+        setResetToken('');
+        setNewPassword('');
+        setConfirmNewPassword('');
+        setResetModalError('');
+        setResetModalSuccess('');
+        if (timerRef.current) clearInterval(timerRef.current);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [forgotPasswordOpen]);
 
   // Password strength calculation
   const calculatePasswordStrength = (pass) => {
@@ -95,8 +136,8 @@ export default function LoginPage({
     setSuccessMessage('');
 
     const email = signInEmail.trim();
-    if (!email) {
-      setErrorMessage('Please enter your email address.');
+    if (!email || !EMAIL_REGEX.test(email)) {
+      setErrorMessage('Please enter a valid email address.');
       return;
     }
     if (!signInPassword) {
@@ -105,18 +146,13 @@ export default function LoginPage({
     }
 
     setIsLoading(true);
+    let redirecting = false;
 
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password: signInPassword })
-      });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.token) {
-        setErrorMessage(data?.detail || 'Invalid email or password. Please verify your credentials.');
-        setIsLoading(false);
+      const result = await loginUser({ email, password: signInPassword, rememberMe });
+      const data = result?.data;
+      if (!result?.ok || !data?.token || !data?.user?.name) {
+        setErrorMessage(result?.error || 'Invalid email or password. Please verify your credentials.');
         return;
       }
 
@@ -128,23 +164,28 @@ export default function LoginPage({
         accountStatus: data.user.account_status || 'active',
         createdAt: data.user.created_at || null,
         token: data.token,
-        expiresAt: data.expires_at || null
+        expiresAt: data.expires_at || null,
+        rememberMe
       };
 
-      saveAuthSession({ token: userData.token, user: userData, expiresAt: userData.expiresAt });
+      saveAuthSession({ token: userData.token, user: userData, expiresAt: userData.expiresAt, rememberMe });
       refreshSocketAuth();
 
       setSuccessMessage(`Sign in verified. Welcome back, ${userData.name}!`);
+      redirecting = true;
 
-      setTimeout(() => {
+      if (redirectTimeoutRef.current) clearTimeout(redirectTimeoutRef.current);
+      redirectTimeoutRef.current = setTimeout(() => {
         if (onLoginSuccess) {
           onLoginSuccess(userData);
         }
       }, 250);
-    } catch (err) {
+    } catch {
       setErrorMessage('Unable to reach authentication server. Please verify the backend service is running.');
     } finally {
-      setIsLoading(false);
+      if (!redirecting) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -157,11 +198,11 @@ export default function LoginPage({
     const name = signUpName.trim();
     const email = signUpEmail.trim();
 
-    if (!name) {
-      setErrorMessage('Please enter your full name.');
+    if (name.length < 2) {
+      setErrorMessage('Full name must be at least 2 characters long.');
       return;
     }
-    if (!email || !email.includes('@')) {
+    if (!email || !EMAIL_REGEX.test(email)) {
       setErrorMessage('Please enter a valid email address.');
       return;
     }
@@ -179,23 +220,19 @@ export default function LoginPage({
     }
 
     setIsLoading(true);
+    let redirecting = false;
 
     try {
-      const res = await fetch(`${API_BASE_URL}/api/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name,
-          email,
-          password: signUpPassword,
-          role: 'Participant'
-        })
+      const result = await registerUser({
+        name,
+        email,
+        password: signUpPassword,
+        role: 'Participant',
+        rememberMe: true
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.token) {
-        setErrorMessage(data?.detail || 'Unable to register account. Please verify your details.');
-        setIsLoading(false);
+      const data = result?.data;
+      if (!result?.ok || !data?.token || !data?.user?.name) {
+        setErrorMessage(result?.error || 'Unable to register account. Please verify your details.');
         return;
       }
 
@@ -207,23 +244,28 @@ export default function LoginPage({
         accountStatus: data.user.account_status || 'active',
         createdAt: data.user.created_at || null,
         token: data.token,
-        expiresAt: data.expires_at || null
+        expiresAt: data.expires_at || null,
+        rememberMe: true
       };
 
-      saveAuthSession({ token: userData.token, user: userData, expiresAt: userData.expiresAt });
+      saveAuthSession({ token: userData.token, user: userData, expiresAt: userData.expiresAt, rememberMe: true });
       refreshSocketAuth();
 
       setSuccessMessage(`Account created successfully! Welcome, ${userData.name}.`);
+      redirecting = true;
 
-      setTimeout(() => {
+      if (redirectTimeoutRef.current) clearTimeout(redirectTimeoutRef.current);
+      redirectTimeoutRef.current = setTimeout(() => {
         if (onLoginSuccess) {
           onLoginSuccess(userData);
         }
       }, 250);
-    } catch (err) {
+    } catch {
       setErrorMessage('Unable to reach registration server. Please verify the backend service is running.');
     } finally {
-      setIsLoading(false);
+      if (!redirecting) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -256,40 +298,50 @@ export default function LoginPage({
     setResetToken('');
     setNewPassword('');
     setConfirmNewPassword('');
+    setShowNewPassword(false);
+    setShowConfirmNewPassword(false);
     setResetModalError('');
     setResetModalSuccess('');
     if (timerRef.current) clearInterval(timerRef.current);
   };
 
-  // Step 1: Send OTP to email
-  const handleSendOtp = async (e) => {
-    e.preventDefault();
-    const email = resetEmail.trim();
-    if (!email || !email.includes('@')) {
+  // Step 1: Send (or resend) OTP to email
+  const dispatchResetOtp = async (targetEmail, isResend = false) => {
+    const email = (targetEmail || '').trim();
+    if (!email || !EMAIL_REGEX.test(email)) {
       setResetModalError('Please enter a valid email address.');
       return;
     }
     setIsResetting(true);
     setResetModalError('');
+    setResetModalSuccess('');
     try {
-      const res = await fetch('http://localhost:8000/api/auth/forgot-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.status === 'success') {
+      const result = await requestPasswordResetOtp({ email });
+      const data = result?.data;
+      if (result?.ok && data?.status === 'success' && data?.sent !== false) {
         setResetStep('otp');
-        setResetModalSuccess(`A 4-digit OTP has been sent to ${email}. Valid for 5 minutes.`);
+        setOtpValue('');
+        setResetModalSuccess(
+          isResend
+            ? `A new 4-digit OTP has been sent to ${email}. Valid for 5 minutes.`
+            : data?.message || `A 4-digit OTP has been sent to ${email}. Valid for 5 minutes.`
+        );
         startOtpTimer();
       } else {
-        setResetModalError(data.detail || 'Failed to send OTP. Please try again.');
+        setResetModalError(
+          data?.message || result?.error || 'Failed to send OTP. Please try again.'
+        );
       }
-    } catch (_) {
+    } catch {
       setResetModalError('Unable to reach the server. Please check your connection.');
     } finally {
       setIsResetting(false);
     }
+  };
+
+  const handleSendOtp = async (e) => {
+    e.preventDefault();
+    await dispatchResetOtp(resetEmail, false);
   };
 
   // Step 2: Verify OTP
@@ -306,21 +358,17 @@ export default function LoginPage({
     setIsResetting(true);
     setResetModalError('');
     try {
-      const res = await fetch('http://localhost:8000/api/auth/verify-otp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: resetEmail.trim(), otp: otpValue }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.status === 'success') {
+      const result = await verifyPasswordResetOtp({ email: resetEmail.trim(), otp: otpValue });
+      const data = result?.data;
+      if (result?.ok && data?.status === 'success') {
         setResetToken(data.reset_token || '');
         setResetStep('newpass');
         setResetModalSuccess('OTP verified! Please set your new password.');
         if (timerRef.current) clearInterval(timerRef.current);
       } else {
-        setResetModalError(data.detail || 'Invalid OTP. Please try again.');
+        setResetModalError(result?.error || 'Invalid OTP. Please try again.');
       }
-    } catch (_) {
+    } catch {
       setResetModalError('Unable to reach the server. Please check your connection.');
     } finally {
       setIsResetting(false);
@@ -341,19 +389,19 @@ export default function LoginPage({
     setIsResetting(true);
     setResetModalError('');
     try {
-      const res = await fetch('http://localhost:8000/api/auth/reset-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: resetToken, new_password: newPassword }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.status === 'success') {
+      const result = await resetPasswordWithToken({ token: resetToken, newPassword });
+      const data = result?.data;
+      if (result?.ok && data?.status === 'success') {
+        const updatedEmail = resetEmail.trim();
         closeResetModal();
+        if (updatedEmail) setSignInEmail(updatedEmail);
+        setSignInPassword('');
+        setMode('signin');
         setSuccessMessage('Password reset successfully! You can now sign in with your new password.');
       } else {
-        setResetModalError(data.detail || 'Failed to reset password. Please try again.');
+        setResetModalError(result?.error || 'Failed to reset password. Please try again.');
       }
-    } catch (_) {
+    } catch {
       setResetModalError('Unable to reach the server. Please check your connection.');
     } finally {
       setIsResetting(false);
@@ -478,6 +526,13 @@ export default function LoginPage({
               </div>
 
               {/* Alert Feedback Messages */}
+              {sessionExpiredNotice && !errorMessage && !successMessage && (
+                <div className="mb-5 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 text-xs sm:text-sm flex items-start space-x-2.5 animate-fadeIn">
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <span className="font-medium leading-relaxed">Your previous session has expired. Please sign in again to continue.</span>
+                </div>
+              )}
+
               {errorMessage && (
                 <div className="mb-5 p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300 text-xs sm:text-sm flex items-start space-x-2.5 animate-fadeIn">
                   <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
@@ -532,7 +587,7 @@ export default function LoginPage({
                           setResetToken('');
                           setNewPassword('');
                           setConfirmNewPassword('');
-                          setResetEmail('');
+                          setResetEmail(signInEmail.trim());
                           setForgotPasswordOpen(true);
                         }}
                         className="text-xs sm:text-sm font-semibold text-deepsea-700 dark:text-sky-400 hover:underline cursor-pointer"
@@ -697,14 +752,22 @@ export default function LoginPage({
                         <Lock className="w-4 h-4 sm:w-5 sm:h-5" />
                       </div>
                       <input
-                        type="password"
+                        type={showSignUpConfirmPassword ? 'text' : 'password'}
                         value={signUpConfirmPassword}
                         onChange={(e) => setSignUpConfirmPassword(e.target.value)}
                         placeholder="Re-enter password"
                         autoComplete="new-password"
                         required
-                        className="w-full pl-11 pr-4 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-deepsea-800/20 focus:border-deepsea-800 dark:focus:border-sky-400 text-sm sm:text-base text-slate-900 dark:text-white placeholder:text-slate-400 transition-all font-medium"
+                        className="w-full pl-11 pr-11 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-deepsea-800/20 focus:border-deepsea-800 dark:focus:border-sky-400 text-sm sm:text-base text-slate-900 dark:text-white placeholder:text-slate-400 transition-all font-medium"
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowSignUpConfirmPassword(!showSignUpConfirmPassword)}
+                        className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        title={showSignUpConfirmPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showSignUpConfirmPassword ? <EyeOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <Eye className="w-4 h-4 sm:w-5 sm:h-5" />}
+                      </button>
                     </div>
                   </div>
 
@@ -788,8 +851,17 @@ export default function LoginPage({
 
       {/* ─── MODAL: FORGOT PASSWORD — 4-digit OTP flow ─── */}
       {forgotPasswordOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-fadeIn">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-8 sm:p-10 max-w-md w-full shadow-2xl space-y-5">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-fadeIn"
+          onClick={closeResetModal}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reset Account Password"
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-8 sm:p-10 max-w-md w-full shadow-2xl space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
 
             {/* Header */}
             <div className="flex items-center space-x-3">
@@ -876,12 +948,25 @@ export default function LoginPage({
                     {otpTimer > 0 ? `OTP expires in ${formatTimer(otpTimer)}` : 'OTP has expired — please request a new one.'}
                   </p>
                 </div>
-                <div className="flex items-center justify-between pt-2">
-                  <button type="button"
-                    onClick={() => { setResetStep('email'); setOtpValue(''); setResetModalError(''); setResetModalSuccess(''); }}
-                    className="text-xs text-deepsea-700 dark:text-sky-400 hover:underline cursor-pointer font-semibold">
-                    ← Resend OTP
-                  </button>
+                <div className="flex items-center justify-between pt-2 gap-2 flex-wrap">
+                  <div className="flex items-center space-x-3">
+                    <button
+                      type="button"
+                      disabled={isResetting}
+                      onClick={() => dispatchResetOtp(resetEmail, true)}
+                      className="text-xs text-deepsea-700 dark:text-sky-400 hover:underline cursor-pointer font-semibold disabled:opacity-50"
+                    >
+                      Resend OTP
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isResetting}
+                      onClick={() => { setResetStep('email'); setOtpValue(''); setResetModalError(''); setResetModalSuccess(''); if (timerRef.current) clearInterval(timerRef.current); }}
+                      className="text-xs text-slate-500 dark:text-slate-400 hover:underline cursor-pointer font-semibold disabled:opacity-50"
+                    >
+                      Change Email
+                    </button>
+                  </div>
                   <div className="flex items-center space-x-3">
                     <button type="button" onClick={closeResetModal}
                       className="px-5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer">
@@ -903,29 +988,49 @@ export default function LoginPage({
                   <label className="block text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     New Password (min. 8 characters)
                   </label>
-                  <input
-                    type="password"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Enter new password"
-                    required
-                    minLength={8}
-                    className="w-full px-4 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 dark:bg-slate-800 text-sm sm:text-base focus:outline-none focus:ring-2 focus:ring-deepsea-800/20 focus:border-deepsea-800 dark:focus:border-sky-400 text-slate-900 dark:text-white font-medium"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showNewPassword ? 'text' : 'password'}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Enter new password"
+                      required
+                      minLength={8}
+                      className="w-full pl-4 pr-11 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 dark:bg-slate-800 text-sm sm:text-base focus:outline-none focus:ring-2 focus:ring-deepsea-800/20 focus:border-deepsea-800 dark:focus:border-sky-400 text-slate-900 dark:text-white font-medium"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword(!showNewPassword)}
+                      className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      title={showNewPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showNewPassword ? <EyeOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <Eye className="w-4 h-4 sm:w-5 sm:h-5" />}
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     Confirm New Password
                   </label>
-                  <input
-                    type="password"
-                    value={confirmNewPassword}
-                    onChange={(e) => setConfirmNewPassword(e.target.value)}
-                    placeholder="Re-enter new password"
-                    required
-                    minLength={8}
-                    className="w-full px-4 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 dark:bg-slate-800 text-sm sm:text-base focus:outline-none focus:ring-2 focus:ring-deepsea-800/20 focus:border-deepsea-800 dark:focus:border-sky-400 text-slate-900 dark:text-white font-medium"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showConfirmNewPassword ? 'text' : 'password'}
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      required
+                      minLength={8}
+                      className="w-full pl-4 pr-11 py-3 rounded-2xl border border-slate-300 dark:border-slate-700 dark:bg-slate-800 text-sm sm:text-base focus:outline-none focus:ring-2 focus:ring-deepsea-800/20 focus:border-deepsea-800 dark:focus:border-sky-400 text-slate-900 dark:text-white font-medium"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmNewPassword(!showConfirmNewPassword)}
+                      className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      title={showConfirmNewPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showConfirmNewPassword ? <EyeOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <Eye className="w-4 h-4 sm:w-5 sm:h-5" />}
+                    </button>
+                  </div>
                 </div>
                 <div className="flex items-center justify-end space-x-3 pt-2">
                   <button type="button" onClick={closeResetModal}

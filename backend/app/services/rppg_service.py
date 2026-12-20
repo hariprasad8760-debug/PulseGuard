@@ -19,11 +19,16 @@ import base64
 from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
 import cv2
-import torch
 
-from app.models.physnet import PhysNet, hr_from_wave
+from app.models.physnet import PhysNet, TORCH_AVAILABLE, TORCH_IMPORT_ERROR, hr_from_wave
 
 logger = logging.getLogger("pulseguard.rppg_service")
+
+if TORCH_AVAILABLE:
+    import torch
+else:  # pragma: no cover - environment DLL/import fallback
+    torch = None  # type: ignore[assignment]
+    from app.models.physnet import load_torch_checkpoint_numpy
 
 # Model configurations
 MODEL_WIDTH = 32
@@ -40,7 +45,7 @@ class RPPGService:
 
     def __init__(self):
         self.model: Optional[PhysNet] = None
-        self.device = torch.device("cpu")
+        self.device = torch.device("cpu") if TORCH_AVAILABLE else None
         self.is_initialized = False
         self.model_metadata: Dict[str, Any] = {}
         self.status = "uninitialized"
@@ -70,9 +75,16 @@ class RPPGService:
             return False
 
         try:
-            logger.info("Loading PhysNet weights from: %s", checkpoint_path)
-            # Use weights_only=False because PyTorch saved a full state dict container
-            ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+            logger.info(
+                "Loading PhysNet weights from: %s (backend=%s)",
+                checkpoint_path,
+                "torch" if TORCH_AVAILABLE else "numpy",
+            )
+            if TORCH_AVAILABLE:
+                # Use weights_only=False because PyTorch saved a full state dict container
+                ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+            else:
+                ckpt = load_torch_checkpoint_numpy(checkpoint_path)
 
             width = MODEL_WIDTH
             if isinstance(ckpt, dict):
@@ -83,20 +95,27 @@ class RPPGService:
                     "clip_seconds": ckpt.get("clip_seconds", 20.0),
                     "best_mae": ckpt.get("best_mae"),
                     "finetune": ckpt.get("finetune"),
+                    "runtime": "torch" if TORCH_AVAILABLE else "numpy",
                 }
                 state_dict = ckpt.get("state_dict", ckpt)
             else:
                 state_dict = ckpt
 
             model = PhysNet(width=width)
-            model.load_state_dict(state_dict, strict=True)
-            model.to(self.device)
-            model.eval()
+            if TORCH_AVAILABLE:
+                model.load_state_dict(state_dict, strict=True)
+                model.to(self.device)
+                model.eval()
+            else:
+                model.load_state_dict_numpy(state_dict)
 
             self.model = model
             self.is_initialized = True
             self.status = "ready"
-            logger.info("PhysNet rPPG model successfully loaded and ready for inference.")
+            logger.info(
+                "PhysNet rPPG model successfully loaded and ready for inference (%s).",
+                "torch" if TORCH_AVAILABLE else "numpy fallback",
+            )
             return True
         except Exception as exc:
             logger.error("Failed to initialize PhysNet model: %s", exc, exc_info=True)
@@ -277,18 +296,15 @@ class RPPGService:
         # 3. Stack frames into (T, H, W, 3)
         raw_clip = np.stack(valid_frames, axis=0)  # (N, 64, 64, 3)
 
-        # 4. Temporal resampling to TARGET_FRAMES (128) if necessary
+        # 4. Vectorized temporal linear resampling to TARGET_FRAMES (128) if necessary
         if count == TARGET_FRAMES:
             clip_resampled = raw_clip
         else:
-            # Interpolate temporally from count -> 128
-            orig_indices = np.linspace(0, count - 1, count)
-            target_indices = np.linspace(0, count - 1, TARGET_FRAMES)
-            clip_resampled = np.zeros((TARGET_FRAMES, CROP_SIZE, CROP_SIZE, 3), dtype=np.float32)
-            for c in range(3):
-                for h in range(CROP_SIZE):
-                    for w in range(CROP_SIZE):
-                        clip_resampled[:, h, w, c] = np.interp(target_indices, orig_indices, raw_clip[:, h, w, c])
+            pos = np.linspace(0.0, float(count - 1), TARGET_FRAMES, dtype=np.float32)
+            idx0 = np.floor(pos).astype(np.int32)
+            idx1 = np.minimum(idx0 + 1, count - 1)
+            alpha = (pos - idx0)[:, None, None, None]
+            clip_resampled = (raw_clip[idx0] * (1.0 - alpha) + raw_clip[idx1] * alpha).astype(np.float32)
 
         # Adjust effective sampling rate post-resampling:
         # The 128 resampled frames span the duration of the original clip:
@@ -298,13 +314,17 @@ class RPPGService:
         # 5. Format tensor: (B, 3, T, H, W)
         tensor_in = np.transpose(clip_resampled, (3, 0, 1, 2))  # (3, 128, 64, 64)
         tensor_in = np.expand_dims(tensor_in, axis=0)           # (1, 3, 128, 64, 64)
-        torch_tensor = torch.from_numpy(tensor_in).to(self.device, dtype=torch.float32)
 
         # 6. Execute Model Inference
         try:
-            with torch.no_grad():
-                output_wave = self.model(torch_tensor)  # (1, 128)
-            waveform_np = output_wave[0].cpu().numpy()  # (128,)
+            if TORCH_AVAILABLE:
+                torch_tensor = torch.from_numpy(tensor_in).to(self.device, dtype=torch.float32)
+                with torch.no_grad():
+                    output_wave = self.model(torch_tensor)  # (1, 128)
+                waveform_np = output_wave[0].cpu().numpy()  # (128,)
+            else:
+                output_wave = self.model.forward_numpy(tensor_in)  # (1, 128)
+                waveform_np = output_wave[0]  # (128,)
         except Exception as exc:
             logger.error("Error during PhysNet model forward pass: %s", exc)
             return {

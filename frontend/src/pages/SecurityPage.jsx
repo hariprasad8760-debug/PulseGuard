@@ -44,12 +44,6 @@ const threats = [
     description: 'Tracks inner mouth opening/closing kinematics over time and compares articulation rhythm against passive microphone speech RMS.',
     technical: 'MAR kinematics, envelope cross-correlation, offset analysis',
   },
-  {
-    icon: Eye,
-    title: 'Eye Gaze & Screen Attention',
-    description: 'Estimates approximate camera/screen gaze directions from iris landmarks and monitors looking-away duration without classifying distraction as fraud.',
-    technical: '2D iris projection, occlusion & blink tolerance',
-  },
 ];
 
 export default function SecurityPage() {
@@ -108,7 +102,7 @@ export default function SecurityPage() {
             {[
               'Face Detection', 'Facial Landmarks', 'PhysNet rPPG',
               'Deepfake CNN', 'Head Rotation', 'Lip & A/V Sync',
-              'Eye Gaze Tracking', 'Temporal Consistency', 'Overall Risk Review'
+              'Temporal Consistency', 'Overall Risk Review'
             ].map((step, i, arr) => (
               <React.Fragment key={step}>
                 <div className="bg-white border border-deepsea-200 text-deepsea-800 text-xs font-semibold px-3 py-2 rounded-xl shadow-xs">
@@ -118,7 +112,7 @@ export default function SecurityPage() {
               </React.Fragment>
             ))}
           </div>
-          <p className="mt-6 text-xs text-slate-500">All 8 screening modules run live inside the AI Security Panel as assistive screening indicators for human review.</p>
+          <p className="mt-6 text-xs text-slate-500">All 7 screening modules run live inside the AI Security Panel as assistive screening indicators for human review.</p>
         </div>
       </section>
     </div>

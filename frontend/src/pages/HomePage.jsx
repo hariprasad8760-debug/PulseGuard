@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Shield, Video, Users, ArrowRight, Lock, Cpu, Globe,
-  Eye, Brain, Activity, CheckCircle, Zap, Copy, Check,
+  Brain, Activity, CheckCircle, Zap, Copy, Check,
   KeyRound, User, AlertCircle, X, ShieldCheck, Sparkles, ChevronDown, LogIn,
   Mic, Layers, History
 } from 'lucide-react';
@@ -14,11 +14,21 @@ import InterviewHistoryDashboard from '../components/InterviewHistoryDashboard';
 function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', onAuthRejected, onRoomActivity }) {
   const [step, setStep] = useState(1);
   const [userName, setUserName] = useState(defaultUserName);
+
+  useEffect(() => {
+    if (defaultUserName) {
+      setUserName((prev) => prev || defaultUserName);
+    }
+  }, [defaultUserName]);
   const [maxParticipants, setMaxParticipants] = useState(5);
   const [roomMode, setRoomMode] = useState('interview'); // 'normal' | 'interview'
   const [selectedAnalyses, setSelectedAnalyses] = useState([...ALL_ANALYSIS_KEYS]);
   const [generatedCode, setGeneratedCode] = useState('');
-  const [createdConfig, setCreatedConfig] = useState({ roomMode: 'interview', enabledAnalyses: [...ALL_ANALYSIS_KEYS] });
+  const [createdConfig, setCreatedConfig] = useState({
+    roomMode: 'interview',
+    enabledAnalyses: [...ALL_ANALYSIS_KEYS],
+    participantId: null
+  });
   const [isCopied, setIsCopied] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -53,16 +63,25 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
     setIsLoading(true);
     const analysesToSend = roomMode === 'normal' ? [] : selectedAnalyses;
     const socket = getSocket();
-    socket.emit(
+    if (!socket.connected) {
+      socket.connect();
+    }
+    socket.timeout(8000).emit(
       'create-room',
       { userName: name, maxParticipants, roomMode, enabledAnalyses: analysesToSend, token: authToken },
-      (res) => {
+      (err, res) => {
+        if (err) {
+          setIsLoading(false);
+          setError('Connection timed out reaching the room server. Please try again.');
+          return;
+        }
         setIsLoading(false);
         if (res?.success) {
           setGeneratedCode(res.roomCode);
           setCreatedConfig({
             roomMode: res.roomMode || roomMode,
-            enabledAnalyses: Array.isArray(res.enabledAnalyses) ? res.enabledAnalyses : analysesToSend
+            enabledAnalyses: Array.isArray(res.enabledAnalyses) ? res.enabledAnalyses : analysesToSend,
+            participantId: res.participantId || null
           });
           setStep(2);
           if (onRoomActivity) onRoomActivity();
@@ -299,6 +318,7 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
                   roomCode: generatedCode,
                   userName: userName.trim(),
                   isHost: true,
+                  participantId: createdConfig.participantId || null,
                   maxParticipants,
                   roomMode: createdConfig.roomMode,
                   enabledAnalyses: createdConfig.enabledAnalyses
@@ -318,6 +338,12 @@ function CreateRoomCard({ onRoomCreated, authToken = '', defaultUserName = '', o
 // ─── Join Room Inline Card ────────────────────────────────────────────────────
 function JoinRoomCard({ onRoomJoined, authToken = '', defaultUserName = '', onAuthRejected }) {
   const [userName, setUserName] = useState(defaultUserName);
+
+  useEffect(() => {
+    if (defaultUserName) {
+      setUserName((prev) => prev || defaultUserName);
+    }
+  }, [defaultUserName]);
   const [roomCode, setRoomCode] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -334,28 +360,51 @@ function JoinRoomCard({ onRoomJoined, authToken = '', defaultUserName = '', onAu
     if (!code) { setError('Please enter the room code.'); return; }
     setError('');
     setIsLoading(true);
+    const clientSessionId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `cs_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
     const socket = getSocket();
-    socket.emit('validate-room', { roomCode: code, userName: name, token: authToken }, (res) => {
-      setIsLoading(false);
-      if (res?.success) { 
-        onRoomJoined({ 
-          roomCode: code, 
-          userName: name, 
-          isHost: false, 
-          forceParticipant: true,
-          maxParticipants: res.maxParticipants || 5,
-          roomMode: res.roomMode || 'interview',
-          enabledAnalyses: Array.isArray(res.enabledAnalyses) ? res.enabledAnalyses : ALL_ANALYSIS_KEYS
-        }); 
-      } else if (res?.error === 'auth_required' || res?.error === 'session_expired') {
-        setError(res?.message || 'Authentication required.');
-        onAuthRejected && onAuthRejected('join', res.error === 'session_expired');
-      } else {
-        if (res?.error === 'room_full') setError(res?.message || 'This room is already full (maximum 5 participants).');
-        else if (res?.error === 'invalid_code') setError(res?.message || 'Invalid Room Code');
-        else setError(res?.message || 'Invalid Room Code');
+    if (!socket.connected) {
+      socket.connect();
+    }
+    socket.timeout(8000).emit(
+      'validate-room',
+      { roomCode: code, userName: name, token: authToken, forceParticipant: true, clientSessionId },
+      (err, res) => {
+        if (err) {
+          setIsLoading(false);
+          setError('Connection timed out reaching the room server. Please try again.');
+          return;
+        }
+        setIsLoading(false);
+        if (res?.success) {
+          onRoomJoined({ 
+            roomCode: code, 
+            userName: name, 
+            isHost: false, 
+            forceParticipant: true,
+            clientSessionId,
+            maxParticipants: res.maxParticipants || 5,
+            roomMode: res.roomMode || 'interview',
+            enabledAnalyses: Array.isArray(res.enabledAnalyses) ? res.enabledAnalyses : ALL_ANALYSIS_KEYS
+          }); 
+        } else if (res?.error === 'auth_required' || res?.error === 'session_expired') {
+          setError(res?.message || 'Authentication required.');
+          onAuthRejected && onAuthRejected('join', res.error === 'session_expired');
+        } else {
+          if (res?.error === 'user_blocked' || res?.statusCode === 403) {
+            setError(res?.message || 'You have been blocked by the host from joining this room.');
+          } else if (res?.error === 'room_full') {
+            setError(res?.message || 'This room is already full (maximum 5 participants).');
+          } else if (res?.error === 'invalid_code') {
+            setError(res?.message || 'Invalid Room Code');
+          } else {
+            setError(res?.message || 'Invalid Room Code');
+          }
+        }
       }
-    });
+    );
   };
 
   return (
@@ -447,6 +496,9 @@ export default function HomePage({
   onRequireRegister,
   onSessionExpired,
   sessionExpiredNotice = false,
+  onDismissSessionNotice,
+  roomNotice = null,
+  onDismissRoomNotice,
   historyRefreshKey = 0
 }) {
   const [loginModalAction, setLoginModalAction] = useState(null); // null | 'create' | 'join'
@@ -466,6 +518,59 @@ export default function HomePage({
 
   return (
     <div className="flex-1 flex flex-col bg-white dark:bg-slate-950 transition-colors duration-200 relative">
+      {roomNotice?.message && (
+        <div
+          role="alert"
+          data-testid="room-removal-banner"
+          className="bg-rose-50 dark:bg-rose-950/70 border-b border-rose-200 dark:border-rose-900 px-4 py-3"
+        >
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-rose-900 dark:text-rose-200">
+            <div className="flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+              <span className="font-semibold">{roomNotice.message}</span>
+            </div>
+            {onDismissRoomNotice && (
+              <button
+                type="button"
+                onClick={onDismissRoomNotice}
+                className="p-1 rounded-lg text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer"
+                aria-label="Dismiss call notice"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {sessionExpiredNotice && !isAuthenticatedUser && (
+        <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-900 px-4 py-3">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200">
+            <div className="flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="font-semibold">Your session has expired. Please sign in again to create or join rooms.</span>
+            </div>
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                onClick={() => onRequireLogin && onRequireLogin()}
+                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs cursor-pointer transition-colors"
+              >
+                Sign In Again
+              </button>
+              {onDismissSessionNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissSessionNotice}
+                  className="p-1 rounded-lg text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 cursor-pointer"
+                  aria-label="Dismiss session notice"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
       {/* Hero Section */}
       <section className="bg-white dark:bg-slate-950 border-b border-slate-100 dark:border-slate-800">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 sm:py-24 text-center">
@@ -480,7 +585,7 @@ export default function HomePage({
           </h1>
 
           <p className="mt-6 text-lg sm:text-xl text-slate-600 dark:text-slate-300 max-w-2xl mx-auto leading-relaxed">
-            Connect in real time while PulseGuard AI analyzes liveness, rPPG pulse, deepfake artifacts, lip-audio synchronization, and eye gaze direction during live calls.
+            Connect in real time while PulseGuard AI analyzes liveness, rPPG pulse, deepfake artifacts, and lip-audio synchronization during live calls.
           </p>
 
           <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-4">
@@ -559,12 +664,10 @@ export default function HomePage({
               description="EfficientNet-B4 spatial model evaluating facial manipulation and synthetic blending cues." />
             <FeatureCard icon={Mic} color="deepsea" title="Lip & A/V Sync Analysis" badge="Active"
               description="Tracks mouth articulation open/close kinematics against live microphone speech RMS energy." />
-            <FeatureCard icon={Eye} color="deepsea" title="Eye Gaze Tracking" badge="Active"
-              description="Estimates camera/screen gaze directions and tracks looking-away intervals cleanly." />
             <FeatureCard icon={Layers} color="deepsea" title="Temporal Analysis" badge="Active"
               description="Detects frame-to-frame facial continuity breaks, lighting flicker, and prediction oscillation." />
             <FeatureCard icon={ShieldCheck} color="emerald" title="Overall Risk Review" badge="Active"
-              description="Correlates all 8 AI modules into transparent Low, Medium, High, and Inconclusive review states." />
+              description="Correlates all 7 AI modules into transparent Low, Medium, High, and Inconclusive review states." />
             <FeatureCard icon={Lock} color="deepsea" title="Privacy Protection" badge="Active"
               description="On-device media capture and passive audio RMS envelopes with zero stored audio or raw video." />
           </div>
@@ -682,12 +785,14 @@ export default function HomePage({
         sessionExpired={modalSessionExpired}
         onClose={() => setLoginModalAction(null)}
         onLogin={() => {
+          const action = loginModalAction || 'create';
           setLoginModalAction(null);
-          if (onRequireLogin) onRequireLogin();
+          if (onRequireLogin) onRequireLogin(action);
         }}
         onRegister={() => {
+          const action = loginModalAction || 'create';
           setLoginModalAction(null);
-          if (onRequireRegister) onRequireRegister();
+          if (onRequireRegister) onRequireRegister(action);
         }}
       />
 

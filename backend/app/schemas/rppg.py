@@ -15,6 +15,7 @@ class RPPGAnalyzeRequest(BaseModel):
     frames: List[RPPGFrameItem] = Field(..., description="Sequence of face frames")
     fps: Optional[float] = Field(default=None, description="Effective frame rate of captured sequence")
     session_id: Optional[str] = Field(default=None, description="Optional room or call identifier")
+    participant_id: Optional[str] = Field(default=None, description="Optional unique participant identifier")
 
 
 class RPPGAnalyzeResponse(BaseModel):

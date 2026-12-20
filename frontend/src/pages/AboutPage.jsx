@@ -60,12 +60,6 @@ const threats = [
     description: 'Tracks inner mouth aspect ratio (MAR) opening and closing cycles over time and compares visible articulation energy against passive microphone speech RMS.',
     technical: 'MAR kinematics, envelope cross-correlation, offset detection',
   },
-  {
-    icon: Eye,
-    title: 'Eye Gaze & Screen Attention Tracking',
-    description: 'Uses MediaPipe iris & eyelid landmarks to estimate approximate gaze directions (Camera, Screen, Left, Right, Up, Down) without classifying looking away as fraud.',
-    technical: '2D iris projection geometry, look-away duration & occlusion tolerance',
-  },
 ];
 
 const techAreas = [
@@ -74,7 +68,6 @@ const techAreas = [
   { title: 'Deepfake CNN', desc: 'Pretrained EfficientNet-B4 spatial forgery indicator classification.', category: 'AI Models' },
   { title: 'PhysNet rPPG', desc: '3D-CNN remote photoplethysmography blood volume pulse extraction.', category: 'Biometrics' },
   { title: 'Lip & A/V Sync', desc: 'Visible mouth articulation tracking synchronized with Web Audio RMS activity.', category: 'Biometrics' },
-  { title: 'Eye Gaze Tracking', desc: 'Iris landmark gaze direction estimation and blink/glare handling.', category: 'Vision' },
   { title: 'Temporal Consistency', desc: 'Multi-frame tracking continuity, luminance separation, and stability analysis.', category: 'AI Models' },
   { title: 'Unified AI Risk Engine', desc: 'Hysteresis-aware multi-signal screening dashboard without single-frame false positives.', category: 'Security' }
 ];
@@ -86,7 +79,6 @@ const pipelineSteps = [
   'Deepfake CNN',
   'Head Rotation',
   'Lip & Audio Sync',
-  'Eye Gaze Tracking',
   'Temporal Consistency',
   'Overall Risk Review'
 ];
@@ -244,7 +236,7 @@ export default function AboutPage() {
               <span>Development Stage Disclosure</span>
             </div>
             <p className="text-xs text-sky-800 dark:text-sky-300 leading-relaxed">
-              Multi-participant WebRTC calling, MediaPipe face/landmark tracking, PhysNet rPPG, EfficientNet-B4 Deepfake CNN, Lip-Audio Synchronization, Eye Gaze Tracking, Temporal Consistency, and Unified AI Risk Review are integrated into the live AI Security Panel as assistive screening indicators for human review.
+              Multi-participant WebRTC calling, MediaPipe face/landmark tracking, PhysNet rPPG, EfficientNet-B4 Deepfake CNN, Lip-Audio Synchronization, Temporal Consistency, and Unified AI Risk Review are integrated into the live AI Security Panel as assistive screening indicators for human review.
             </p>
           </div>
         </div>

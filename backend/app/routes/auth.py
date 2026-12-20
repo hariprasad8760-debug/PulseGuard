@@ -36,6 +36,7 @@ OTP_STORE: dict = {}
 VERIFIED_TOKENS: dict = {}
 
 SESSION_TTL_SECONDS = 86400  # 24 hours
+REMEMBER_ME_TTL_SECONDS = 30 * 86400  # 30 days
 
 
 def _serialize_user(user: User) -> UserProfile:
@@ -177,7 +178,8 @@ async def register(payload: RegisterRequest, db: Session = Depends(get_db)):
             detail="Account already exists",
         )
 
-    token, expires_at = _create_db_session(db, new_user)
+    ttl_seconds = REMEMBER_ME_TTL_SECONDS if payload.remember_me else SESSION_TTL_SECONDS
+    token, expires_at = _create_db_session(db, new_user, ttl_seconds=ttl_seconds)
     profile = _serialize_user(new_user)
 
     return AuthResponse(
@@ -221,7 +223,8 @@ async def login(credentials: LoginRequest, db: Session = Depends(get_db)):
             detail="Incorrect password",
         )
 
-    token, expires_at = _create_db_session(db, user)
+    ttl_seconds = REMEMBER_ME_TTL_SECONDS if credentials.remember_me else SESSION_TTL_SECONDS
+    token, expires_at = _create_db_session(db, user, ttl_seconds=ttl_seconds)
     profile = _serialize_user(user)
 
     return AuthResponse(
@@ -332,11 +335,12 @@ async def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_
     OTP_STORE[email] = {"otp": otp, "expires_at": expires_at}
 
     result = send_otp_email(to_email=email, otp=otp)
+    sent = bool(result.get("sent", True))
 
     return ForgotPasswordResponse(
-        status="success",
+        status="success" if sent else "error",
         email=email,
-        sent=result.get("sent", True),
+        sent=sent,
         message=result.get("message", f"OTP dispatched to {email}. Valid for 5 minutes."),
     )
 
@@ -422,6 +426,10 @@ async def reset_password(req: ResetPasswordRequest, db: Session = Depends(get_db
         )
 
     user.password_hash = hash_password(req.new_password)
+    db.query(UserSession).filter(
+        UserSession.user_id == user.id,
+        UserSession.revoked.is_(False),
+    ).update({"revoked": True})
     db.commit()
     VERIFIED_TOKENS.pop(token, None)
 

@@ -10,8 +10,11 @@ export default defineConfig({
         target: 'http://localhost:3001',
         ws: true
       },
-      '/api': {
+      '^/api/room(/|$)': {
         target: 'http://localhost:3001'
+      },
+      '/api': {
+        target: 'http://localhost:8000'
       }
     }
   }

@@ -41,7 +41,9 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3000",
         "http://127.0.0.1:3001"
     ]
-    CORS_ORIGIN_REGEX: Optional[str] = r"^https://.*\.vercel\.app$"
+    CORS_ORIGIN_REGEX: Optional[str] = (
+        r"^(https://.*\.vercel\.app|http://localhost(:\d+)?|http://127\.0\.0\.1(:\d+)?)$"
+    )
 
     # Node.js WebRTC signaling server URL
     NODE_SIGNALING_URL: str = "http://localhost:3001"

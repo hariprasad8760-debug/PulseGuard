@@ -25,7 +25,6 @@ class RiskAssessRequest(BaseModel):
     deepfake_cnn: Optional[Dict[str, Any]] = None
     head_rotation: Optional[Dict[str, Any]] = None
     lip_audio_sync: Optional[Dict[str, Any]] = None
-    eye_gaze: Optional[Dict[str, Any]] = None
     temporal_analysis: Optional[Dict[str, Any]] = None
 
 

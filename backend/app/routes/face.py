@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from app.core.database import get_db
-from app.core.permissions import verify_room_security_access
+from app.core.permissions import verify_active_analysis_target, verify_room_security_access
 from app.db.models import User
 from app.routes.auth import get_current_user
 from app.schemas.face import FaceDetectResponse
@@ -42,11 +42,18 @@ async def detect_face(
     content_type = request.headers.get("content-type", "").lower()
     image_bytes: Optional[bytes] = None
     room_code: Optional[str] = request.query_params.get("room_code") or request.query_params.get("session_id")
+    participant_id: Optional[str] = request.query_params.get("participant_id")
 
     if "multipart/form-data" in content_type:
         form = await request.form()
         room_code = form.get("room_code") or form.get("session_id") or room_code
+        participant_id = form.get("participant_id") or participant_id
         verify_room_security_access(db, current_user, str(room_code) if room_code else None)
+        verify_active_analysis_target(
+            db,
+            str(room_code) if room_code else None,
+            str(participant_id) if participant_id else None,
+        )
         file = form.get("file")
         if not file or not hasattr(file, "read"):
             raise HTTPException(
@@ -78,7 +85,13 @@ async def detect_face(
             )
 
         room_code = body.get("room_code") or body.get("session_id") or room_code
+        participant_id = body.get("participant_id") or participant_id
         verify_room_security_access(db, current_user, str(room_code) if room_code else None)
+        verify_active_analysis_target(
+            db,
+            str(room_code) if room_code else None,
+            str(participant_id) if participant_id else None,
+        )
 
         raw_b64 = body.get("frame_base64")
         if not raw_b64:
