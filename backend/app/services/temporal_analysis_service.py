@@ -630,30 +630,14 @@ class TemporalAnalysisService:
                 "detail": f"Facial expression variation detected (MAR span {mar_range:.3f}); normal human behaviour.",
             })
 
-        # Head movement smoothness & rigid anchor landmark jitter
+        # Rigid anchor landmark jitter (head rotation analysis removed)
         anchor_deltas: List[float] = []
-        pose_jumps = 0
         landmark_discontinuities = 0
-        head_motion_range = max(max(yaws) - min(yaws), max(pitches) - min(pitches))
 
         for i in range(1, len(geom_frames)):
             ts_prev, g_prev = geom_frames[i - 1]
             ts_curr, g_curr = geom_frames[i]
             dt = ts_curr - ts_prev
-
-            dyaw = abs(g_curr["yaw"] - g_prev["yaw"])
-            dpitch = abs(g_curr["pitch"] - g_prev["pitch"])
-
-            if 0 < dt <= HEAD_POSE_JUMP_DT_MS and (dyaw > HEAD_POSE_JUMP_THRESHOLD or dpitch > HEAD_POSE_JUMP_THRESHOLD):
-                pose_jumps += 1
-                msg = f"Abrupt head pose discontinuity (dyaw={dyaw:.2f}, dpitch={dpitch:.2f} in {round(dt)} ms)."
-                inconsistencies.append(msg)
-                ts_observations.append({
-                    "timestamp_ms": ts_curr,
-                    "category": "head_pose_jump",
-                    "severity": "inconsistency",
-                    "detail": msg,
-                })
 
             a_delta = _compute_anchor_delta(g_prev, g_curr)
             anchor_deltas.append(a_delta)
@@ -672,16 +656,9 @@ class TemporalAnalysisService:
 
         median_jitter = round(float(np.median(anchor_deltas)), 4) if anchor_deltas else 0.0
 
-        if pose_jumps > 0:
-            head_state = "Discontinuous Jump Detected"
-        elif head_motion_range >= 0.08:
-            head_state = "Natural Head Motion"
-        else:
-            head_state = "Steady Frontal Pose"
-
-        if landmark_discontinuities > 0 or pose_jumps > 0:
+        if landmark_discontinuities > 0:
             movement_consistency = "Irregular"
-        elif expression_variation or head_motion_range >= 0.08 or blink_count > 0:
+        elif expression_variation or blink_count > 0:
             movement_consistency = "Normal Variation"
         else:
             movement_consistency = "Consistent"
@@ -691,7 +668,7 @@ class TemporalAnalysisService:
             "blink_count": blink_count,
             "blinking_pattern": blinking_pattern,
             "expression_variation_detected": expression_variation,
-            "head_movement_state": head_state,
+            "head_movement_state": "Not Analyzed",
             "lighting_adaptation_detected": False,
             "landmark_jitter_iod": median_jitter,
             "lip_consistency": "Normal" if expression_variation or mar_range >= 0.01 else "Insufficient Data",

@@ -379,7 +379,7 @@ export default function App() {
         {isPreVerifying && roomData && currentUser ? (
           <PreInterviewVerification
             roomData={roomData}
-            candidateName={currentUser.name || roomData.userName}
+            candidateName={roomData.userName || currentUser.name}
             onVerificationComplete={handleVerificationComplete}
             onCancel={handleVerificationCancel}
           />
@@ -388,7 +388,7 @@ export default function App() {
           <CallScreen
             roomData={roomData}
             initialStream={preVerifiedStream}
-            candidateId={currentUser.name || roomData.userName}
+            candidateId={roomData.participantId || roomData.clientSessionId || roomData.userName || currentUser.name}
             onLeaveCall={handleLeaveCall}
           />
         ) : (

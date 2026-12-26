@@ -21,15 +21,50 @@ function LiveBvpWaveform({ rppgData, rppgStatus }) {
   const bufferRef = useRef([]);
   const phaseRef = useRef(0);
   const targetWaveformRef = useRef(null);
-  const currentBpmRef = useRef(72);
+  const currentBpmRef = useRef(null);
+  const amplitudeRef = useRef(0); // 0 = straight line, low/medium/high smooth wave scaled by real PhysNet result
 
-  // Update target waveform template and BPM when fresh PhysNet analysis arrives
+  // Smooth the real PhysNet waveform and scale amplitude strictly from real signal quality
   useEffect(() => {
-    if (rppgData?.waveform && Array.isArray(rppgData.waveform) && rppgData.waveform.length >= 8) {
-      targetWaveformRef.current = rppgData.waveform;
-    }
-    if (rppgData?.heart_rate_bpm && rppgData.heart_rate_bpm >= 42 && rppgData.heart_rate_bpm <= 180) {
-      currentBpmRef.current = rppgData.heart_rate_bpm;
+    const hasRealPulse = Boolean(
+      rppgData?.signal_available &&
+        rppgData?.heart_rate_bpm &&
+        rppgData.heart_rate_bpm >= 42 &&
+        rppgData.heart_rate_bpm <= 180 &&
+        Array.isArray(rppgData?.waveform) &&
+        rppgData.waveform.length >= 8
+    );
+
+    if (hasRealPulse) {
+      const raw = rppgData.waveform;
+      // Gentle smoothing passes to restore the clean liquid BVP look (no jagged noise)
+      let smooth = raw.map((v) => Number(v) || 0);
+      for (let pass = 0; pass < 2; pass += 1) {
+        smooth = smooth.map((_, idx) => {
+          const prev = smooth[(idx - 1 + smooth.length) % smooth.length];
+          const curr = smooth[idx];
+          const next = smooth[(idx + 1) % smooth.length];
+          return prev * 0.25 + curr * 0.5 + next * 0.25;
+        });
+      }
+      const maxAbs = Math.max(...smooth.map((v) => Math.abs(v)), 0.001);
+      targetWaveformRef.current = smooth.map((v) => v / maxAbs);
+      currentBpmRef.current = Number(rppgData.heart_rate_bpm);
+
+      const q = (rppgData.signal_quality || '').toLowerCase();
+      if (q === 'high') {
+        amplitudeRef.current = 1.75; // big smooth wave
+      } else if (q === 'medium') {
+        amplitudeRef.current = 1.35; // strong smooth wave
+      } else if (q === 'low') {
+        amplitudeRef.current = 0.95; // clear visible smooth wave
+      } else {
+        amplitudeRef.current = 0;
+      }
+    } else {
+      targetWaveformRef.current = null;
+      currentBpmRef.current = null;
+      amplitudeRef.current = 0;
     }
   }, [rppgData]);
 
@@ -65,29 +100,27 @@ function LiveBvpWaveform({ rppgData, rppgStatus }) {
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      // Advance cardiac cycle phase smoothly based on measured BPM
-      const bpm = currentBpmRef.current || 72;
-      const freqHz = bpm / 60; // e.g. 72 BPM = 1.2 Hz
-      phaseRef.current = (phaseRef.current + dt * freqHz * Math.PI * 2) % (Math.PI * 2);
-
-      // Synthesize smooth continuous pulse sample from PhysNet waveform
+      // Smooth continuous scrolling: straight flat line when result is 0 (never freezes),
+      // big smooth cosine-interpolated BVP wave whenever a real pulse result arrives
       let sampleVal = 0;
       const wave = targetWaveformRef.current;
+      const bpm = currentBpmRef.current;
+      const amp = amplitudeRef.current;
 
-      if (wave && wave.length >= 8) {
-        // Continuous circular phase sampling across the waveform
+      if (wave && wave.length >= 8 && bpm && bpm >= 42 && bpm <= 180 && amp > 0) {
+        const freqHz = bpm / 60;
+        phaseRef.current = (phaseRef.current + dt * freqHz * Math.PI * 2) % (Math.PI * 2);
         const normPhase = phaseRef.current / (Math.PI * 2);
         const indexFloat = normPhase * (wave.length - 1);
         const i0 = Math.floor(indexFloat);
         const i1 = (i0 + 1) % wave.length;
         const frac = indexFloat - i0;
-        // Smooth cosine interpolation between discrete bins
         const smoothFrac = (1 - Math.cos(frac * Math.PI)) / 2;
-        sampleVal = wave[i0] * (1 - smoothFrac) + wave[i1] * smoothFrac;
+        sampleVal = (wave[i0] * (1 - smoothFrac) + wave[i1] * smoothFrac) * amp;
       } else {
-        // Natural resting physiological BVP pulse curve (systolic stroke + dicrotic notch)
-        const p = phaseRef.current;
-        sampleVal = Math.sin(p) * 1.15 + Math.sin(p * 2 + 0.35) * 0.45 + Math.sin(p * 3 + 0.8) * 0.15;
+        // Keep phase & scrolling buffer continuously running on exact flat 0 line
+        phaseRef.current = (phaseRef.current + dt * Math.PI * 1.4) % (Math.PI * 2);
+        sampleVal = 0;
       }
 
       // Clamp to physiological range
@@ -176,24 +209,36 @@ function LiveBvpWaveform({ rppgData, rppgStatus }) {
         ctx.fill();
         ctx.restore();
 
-        // Stroke glowing pulse curve
+        // Stroke smooth rose glowing pulse curve (original style)
         ctx.save();
-        ctx.lineWidth = 2.0;
-        ctx.strokeStyle = '#f43f5e';
-        ctx.shadowColor = 'rgba(244, 63, 94, 0.8)';
-        ctx.shadowBlur = 6;
+        ctx.lineWidth = amplitudeRef.current > 0 ? 2.0 : 1.5;
+        ctx.strokeStyle = amplitudeRef.current > 0 ? '#f43f5e' : '#64748b';
+        ctx.shadowColor = amplitudeRef.current > 0 ? 'rgba(244, 63, 94, 0.8)' : 'transparent';
+        ctx.shadowBlur = amplitudeRef.current > 0 ? 6 : 0;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.stroke();
         ctx.restore();
 
+        // Draw moving sweep glow bar so even straight-line mode visibly runs continuously
+        const sweepX = ((now * 0.08) % (width + 40)) - 20;
+        ctx.save();
+        const sweepGrad = ctx.createLinearGradient(sweepX - 24, 0, sweepX + 10, 0);
+        sweepGrad.addColorStop(0, 'rgba(244, 63, 94, 0.0)');
+        sweepGrad.addColorStop(0.7, amplitudeRef.current > 0 ? 'rgba(244, 63, 94, 0.22)' : 'rgba(148, 163, 184, 0.22)');
+        sweepGrad.addColorStop(1, 'rgba(244, 63, 94, 0.0)');
+        ctx.fillStyle = sweepGrad;
+        ctx.fillRect(sweepX - 24, 0, 34, height);
+        ctx.restore();
+
         // Draw animated pulse indicator dot at active right crest
         ctx.save();
-        const pulseAlpha = 0.5 + 0.5 * Math.sin(now / 150);
+        const pulseAlpha = 0.55 + 0.45 * Math.sin(now / 150);
+        const dotColor = amplitudeRef.current > 0 ? `rgba(244, 63, 94, ${pulseAlpha})` : `rgba(148, 163, 184, ${pulseAlpha})`;
         ctx.beginPath();
         ctx.arc(lastX, lastY, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(244, 63, 94, ${pulseAlpha})`;
-        ctx.shadowColor = '#f43f5e';
+        ctx.fillStyle = dotColor;
+        ctx.shadowColor = amplitudeRef.current > 0 ? '#f43f5e' : '#94a3b8';
         ctx.shadowBlur = 8;
         ctx.fill();
 
@@ -497,8 +542,8 @@ export default function SecurityPanel({
   const displayedTargetLabel = hasSelectedCandidate
     ? `${selectedAnalysisCandidate.display_name} (${selectedAnalysisCandidate.participant_id})`
     : eligibleCandidates.length === 0
-    ? 'No permitted candidate'
-    : 'No candidate selected';
+    ? 'No candidate screen'
+    : 'No screen selected';
 
   const riskLevelText = backendState === 'unavailable' ? 'INCONCLUSIVE' : (displayedRisk?.risk_level || 'INCONCLUSIVE');
 
@@ -631,18 +676,21 @@ export default function SecurityPanel({
             </div>
           </div>
 
-          {/* ALL SCREENS LIVE ANALYSIS — Single Eligible Candidate Dropdown Selector */}
+          {/* ALL SCREENS LIVE ANALYSIS — Host Candidate Screen Selection Dropdown */}
           <section
             ref={analysisDropdownRef}
             data-testid="all-screens-analysis-overview"
             className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-xs space-y-2.5"
           >
-            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
               <div className="flex items-center space-x-2 min-w-0">
                 <Layers className="w-4 h-4 text-deepsea-700 dark:text-sky-400 shrink-0" />
                 <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white truncate">
                   All Screens Live Analysis
                 </h3>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 ml-auto">
                 {isHost ? (
                   <div className="relative shrink-0">
                     <button
@@ -650,16 +698,14 @@ export default function SecurityPanel({
                       data-testid="analysis-candidate-dropdown-btn"
                       aria-haspopup="listbox"
                       aria-expanded={analysisDropdownOpen}
-                      aria-label="Select candidate for live AI analysis"
+                      aria-label="Select candidate screen for live AI analysis"
                       onClick={() => setAnalysisDropdownOpen((open) => !open)}
-                      className="inline-flex items-center space-x-1.5 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-800 dark:text-slate-100 transition-colors cursor-pointer"
+                      className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-800 dark:text-slate-100 transition-colors cursor-pointer"
                     >
-                      <span className="truncate max-w-[125px]">
+                      <span className="truncate max-w-[130px]">
                         {hasSelectedCandidate
                           ? selectedAnalysisCandidate.display_name
-                          : eligibleCandidates.length > 0
-                          ? 'Select'
-                          : 'None'}
+                          : 'Select Screen'}
                       </span>
                       <ChevronDown
                         className={`w-3.5 h-3.5 text-sky-500 dark:text-sky-400 shrink-0 transition-transform duration-150 ${
@@ -672,21 +718,21 @@ export default function SecurityPanel({
                       <div
                         data-testid="analysis-candidate-dropdown-menu"
                         role="listbox"
-                        aria-label="Eligible candidates for AI analysis"
-                        className="absolute left-0 mt-1.5 w-64 sm:w-72 rounded-xl bg-white dark:bg-[#0b111e] border border-slate-200 dark:border-slate-700/90 shadow-2xl p-1.5 z-50 space-y-1"
+                        aria-label="Candidate screens for AI analysis"
+                        className="absolute right-0 mt-1.5 w-64 sm:w-72 max-w-[calc(100vw-3rem)] rounded-xl bg-white dark:bg-[#0b111e] border border-slate-200 dark:border-slate-700/90 shadow-2xl p-1.5 z-50 space-y-1"
                       >
                         <div className="px-2 py-1 border-b border-slate-100 dark:border-slate-800">
                           <p className="text-[10px] font-extrabold uppercase tracking-wider text-sky-600 dark:text-sky-400">
-                            Permitted Candidates ({eligibleCandidates.length})
+                            Screen Selection ({eligibleCandidates.length})
                           </p>
                           <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                            Only the selected candidate runs active AI analysis.
+                            Only the selected screen runs active AI analysis.
                           </p>
                         </div>
 
                         {eligibleCandidates.length === 0 ? (
                           <p className="px-2.5 py-2 text-[11px] text-slate-500 dark:text-slate-400">
-                            No candidate has AI security permission enabled yet.
+                            No candidate screens joined the call yet.
                           </p>
                         ) : (
                           <>
@@ -721,6 +767,7 @@ export default function SecurityPanel({
                                       />
                                       <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
                                         {cand.display_name}
+                                        {cand.is_host ? ' (You · Self)' : ''}
                                       </span>
                                     </div>
                                     <p className="text-[10px] font-mono text-sky-600 dark:text-sky-300 pl-3 break-all">
@@ -764,10 +811,10 @@ export default function SecurityPanel({
                     Host Controlled
                   </span>
                 )}
+                <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                  {eligibleCandidates.length} {eligibleCandidates.length === 1 ? 'screen' : 'screens'}
+                </span>
               </div>
-              <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
-                {eligibleCandidates.length} eligible
-              </span>
             </div>
 
             {eligibleCandidates.length === 0 ? (
@@ -776,10 +823,10 @@ export default function SecurityPanel({
                 className="rounded-xl p-3 bg-slate-50 dark:bg-slate-800/50 border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 space-y-1"
               >
                 <p className="font-semibold text-slate-800 dark:text-slate-100">
-                  No candidates granted AI security permission.
+                  No candidate screens joined yet.
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Candidates remain in normal video call mode until the host toggles their permission ON in Access Privilege.
+                  Once candidates join the call, pick a screen from the dropdown to run live AI analysis.
                 </p>
               </div>
             ) : !hasSelectedCandidate ? (
@@ -788,10 +835,10 @@ export default function SecurityPanel({
                 className="rounded-xl p-3 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 text-xs text-sky-900 dark:text-sky-200 space-y-1"
               >
                 <p className="font-semibold">
-                  Select a candidate from the dropdown to start live AI analysis.
+                  Select a candidate screen from the dropdown to start live AI analysis.
                 </p>
                 <p className="text-[11px] text-sky-700 dark:text-sky-300/85">
-                  Only one candidate undergoes active AI analysis at a time.
+                  Only one selected screen undergoes active AI analysis at a time.
                 </p>
               </div>
             ) : (() => {
@@ -910,58 +957,128 @@ export default function SecurityPanel({
             temporalStatus={temporalStatus}
           />
 
-          {/* Section 1: Human Liveness Assessment */}
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
-              <div className="flex items-center space-x-2">
-                <Shield className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
-                  Human Liveness Assessment
-                </h3>
-              </div>
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                backendState === 'unavailable'
-                  ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950 dark:text-rose-400'
-                  : hasFace
-                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950 dark:text-emerald-400'
-                  : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950 dark:text-amber-400'
-              }`}>
-                {backendState === 'unavailable'
-                  ? 'ANALYSIS UNAVAILABLE'
-                  : hasFace
-                  ? 'FACE DETECTED'
-                  : 'INCONCLUSIVE'}
-              </span>
-            </div>
+          {/* Section 1: Human Liveness Assessment (Interlinked with Landmarks, rPPG & Temporal) */}
+          {(() => {
+            const hasKeyRegions = Boolean(
+              primaryFace?.key_regions &&
+                primaryFace.key_regions.forehead &&
+                primaryFace.key_regions.left_cheek &&
+                primaryFace.key_regions.right_cheek &&
+                primaryFace.key_regions.nose_tip
+            );
+            const realBpm = rppgData?.signal_available && rppgData?.heart_rate_bpm
+              ? Number(rppgData.heart_rate_bpm)
+              : null;
+            const realQuality = rppgData?.signal_quality && rppgData.signal_quality !== 'unavailable'
+              ? rppgData.signal_quality
+              : null;
+            const isTempInconsistent = Boolean(
+              temporalData?.status === 'success' &&
+                temporalData?.consistency_status &&
+                temporalData.consistency_status.toLowerCase().includes('inconsisten')
+            );
+            const isLiveSupported = Boolean(
+              backendState !== 'unavailable' &&
+                hasFace &&
+                faceCount === 1 &&
+                realBpm &&
+                (realQuality === 'high' || realQuality === 'medium') &&
+                !isTempInconsistent
+            );
 
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Face Detection Status:</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  {backendState === 'unavailable' ? 'Unavailable' : hasFace ? `Detected (${faceCount} Face${faceCount > 1 ? 's' : ''})` : 'No face in frame'}
-                </span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Facial Landmarks:</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  {hasFace && primaryFace ? `${primaryFace.landmark_count} 3D Mesh Points` : 'Tracking inactive'}
-                </span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Liveness Model Status:</span>
-                <span className="font-semibold text-slate-600 dark:text-slate-300">
-                  Liveness analysis is not available yet.
-                </span>
-              </div>
-            </div>
+            let livenessBadge = 'INCONCLUSIVE';
+            let livenessBadgeClass = 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950 dark:text-amber-400';
+            let livenessStatusText = 'Awaiting face & rPPG data';
 
-            <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-900/60 text-[11px] text-amber-800 dark:text-amber-300 flex items-start space-x-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-              <p className="leading-snug">
-                <strong>Important:</strong> Face detection confirms facial presence and tracking points, but does <em>not</em> verify physical human liveness.
-              </p>
-            </div>
-          </section>
+            if (backendState === 'unavailable') {
+              livenessBadge = 'ANALYSIS UNAVAILABLE';
+              livenessBadgeClass = 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950 dark:text-rose-400';
+              livenessStatusText = 'Backend detector unavailable';
+            } else if (!hasFace) {
+              livenessBadge = 'NO FACE';
+              livenessBadgeClass = 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950 dark:text-amber-400';
+              livenessStatusText = 'No face visible in camera';
+            } else if (faceCount > 1) {
+              livenessBadge = 'MULTIPLE FACES';
+              livenessBadgeClass = 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950 dark:text-rose-400';
+              livenessStatusText = `${faceCount} faces detected — isolate 1 face`;
+            } else if (isLiveSupported) {
+              livenessBadge = 'LIVENESS SUPPORTED';
+              livenessBadgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950 dark:text-emerald-400';
+              livenessStatusText = `Live pulse & landmarks active (${realBpm} BPM)`;
+            } else if (rppgStatus === 'collecting' || rppgStatus === 'analyzing') {
+              livenessBadge = 'EVALUATING';
+              livenessBadgeClass = 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950 dark:text-sky-300';
+              livenessStatusText = rppgStatus === 'collecting' ? 'Collecting real frames for rPPG...' : 'Running PhysNet rPPG analysis...';
+            } else if (isTempInconsistent) {
+              livenessBadge = 'CHECK SIGNAL';
+              livenessBadgeClass = 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950 dark:text-amber-400';
+              livenessStatusText = 'Temporal inconsistency observed';
+            } else if (realBpm && realQuality === 'low') {
+              livenessBadge = 'WEAK SIGNAL';
+              livenessBadgeClass = 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950 dark:text-amber-400';
+              livenessStatusText = `Weak rPPG signal (${realBpm} BPM)`;
+            } else {
+              livenessBadge = 'FACE DETECTED';
+              livenessBadgeClass = 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950 dark:text-sky-300';
+              livenessStatusText = 'Face tracked · awaiting real rPPG pulse';
+            }
+
+            return (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
+                <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                  <div className="flex items-center space-x-2">
+                    <Shield className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                      Human Liveness Assessment
+                    </h3>
+                  </div>
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${livenessBadgeClass}`}>
+                    {livenessBadge}
+                  </span>
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Face Detection Status:</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {backendState === 'unavailable' ? 'Unavailable' : hasFace ? `Detected (${faceCount} Face${faceCount > 1 ? 's' : ''})` : 'No face in frame'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Facial Landmarks:</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {hasFace && primaryFace ? `${primaryFace.landmark_count} 3D Mesh Points` : 'Tracking inactive'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Key rPPG ROIs Tracked:</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {hasKeyRegions ? 'Forehead, Cheeks & Nose' : hasFace ? 'Bounding Box ROI' : 'None'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">rPPG Pulse Link:</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {realBpm
+                        ? `${realBpm} BPM (${realQuality || 'measured'})`
+                        : rppgStatus === 'collecting'
+                        ? 'Collecting frames...'
+                        : rppgStatus === 'analyzing'
+                        ? 'Analyzing...'
+                        : 'Not Available'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Liveness Model Status:</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200 text-right max-w-[58%]">
+                      {livenessStatusText}
+                    </span>
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
 
           {/* Section 2: Remote Photoplethysmography (rPPG) Pulse Estimation */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
@@ -1026,6 +1143,15 @@ export default function SecurityPanel({
               </div>
 
               <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                <span className="text-slate-500 dark:text-slate-400">Pulse Strength (0–100%):</span>
+                <span className="font-mono font-bold text-slate-900 dark:text-white">
+                  {rppgData?.signal_available && typeof rppgData?.confidence === 'number'
+                    ? `${Math.round(Math.max(0, Math.min(1, rppgData.confidence)) * 100)}%`
+                    : '0%'}
+                </span>
+              </div>
+
+              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
                 <span className="text-slate-500 dark:text-slate-400">Signal Quality:</span>
                 <span className="font-semibold text-slate-800 dark:text-slate-200 capitalize">
                   {rppgData?.signal_quality && rppgData.signal_quality !== 'unavailable'
@@ -1058,54 +1184,56 @@ export default function SecurityPanel({
               )}
             </div>
 
-            {/* Smooth Normalized BVP Cardiac Waveform Board */}
-            {Boolean((rppgData?.waveform && rppgData.waveform.length > 0) || rppgStatus === 'collecting' || rppgStatus === 'analyzing' || rppgData?.signal_available) && (
-              <div className="pt-2">
-                <div className="flex justify-between items-center text-[10px] text-slate-400 mb-1.5">
-                  <div className="flex items-center space-x-1.5">
-                    <Activity className="w-3.5 h-3.5 text-rose-500 animate-pulse" />
-                    <span className="font-semibold text-slate-700 dark:text-slate-300">
-                      Normalized BVP Waveform (PhysNet)
-                    </span>
-                  </div>
-                  <div className="flex items-center space-x-1.5">
-                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/50">
-                      {rppgData?.waveform ? '100% Normalized' : 'Calibrating'}
-                    </span>
-                    <span className="text-[10px] text-slate-500 font-mono">
-                      {rppgData?.frames_processed || 0} Frames
-                    </span>
-                  </div>
-                </div>
-
-                {/* Smooth 60 FPS Cardiac Waveform Screen */}
-                <div className="relative h-16 w-full bg-slate-950 rounded-xl p-1.5 overflow-hidden border border-slate-800/80 shadow-inner flex flex-col justify-between">
-                  {/* High-Performance 60 FPS Streaming Canvas */}
-                  <LiveBvpWaveform rppgData={rppgData} rppgStatus={rppgStatus} />
-
-                  {/* Top telemetry indicators overlay */}
-                  <div className="relative z-10 flex justify-between items-center text-[9px] font-mono text-slate-400 px-1 pointer-events-none">
-                    <span className="text-rose-400/80 font-bold tracking-wider">
-                      {rppgData?.signal_available ? 'SYSTOLIC PEAK / DIASTOLIC NOTCH' : 'SYNCHRONIZING BVP PATTERN'}
-                    </span>
-                    <span className="text-slate-500">±2.0σ Norm</span>
-                  </div>
-
-                  {/* Bottom telemetry indicators overlay */}
-                  <div className="relative z-10 flex justify-between items-center text-[9px] font-mono text-slate-400 px-1 pointer-events-none">
-                    <div className="flex items-center space-x-1">
-                      <span className={`w-1.5 h-1.5 rounded-full ${rppgData?.signal_available ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
-                      <span className="text-slate-400">
-                        {rppgData?.signal_available ? 'Live Cardiac Cycle' : 'Awaiting Cycle Synchrony'}
+            {/* Smooth BVP Cardiac Waveform Board (original rose style: big wave / low wave / straight line) */}
+            {(() => {
+              const pulsePct =
+                rppgData?.signal_available && typeof rppgData?.confidence === 'number'
+                  ? Math.round(Math.max(0, Math.min(1, rppgData.confidence)) * 100)
+                  : 0;
+              const q = (rppgData?.signal_quality || '').toLowerCase();
+              const waveLabel = !rppgData?.signal_available || !rppgData?.heart_rate_bpm
+                ? 'STRAIGHT LINE (0%)'
+                : q === 'high'
+                ? `BIG WAVE · ${pulsePct}%`
+                : q === 'medium'
+                ? `MEDIUM WAVE · ${pulsePct}%`
+                : q === 'low'
+                ? `LOW WAVE · ${pulsePct}%`
+                : 'STRAIGHT LINE (0%)';
+              const hasPulse = rppgData?.signal_available && Boolean(rppgData?.heart_rate_bpm);
+              return (
+                <div className="pt-2">
+                  <div className="flex justify-between items-center text-[10px] text-slate-400 mb-1.5">
+                    <div className="flex items-center space-x-1.5">
+                      <Activity className={`w-3.5 h-3.5 ${hasPulse ? 'text-rose-500 animate-pulse' : 'text-slate-500'}`} />
+                      <span className="font-semibold text-slate-700 dark:text-slate-300">
+                        Normalized BVP Waveform (PhysNet)
                       </span>
                     </div>
-                    <span className="text-slate-500">
-                      {rppgData?.heart_rate_bpm ? `${rppgData.heart_rate_bpm} BPM Peak` : 'PhysNet 3D-CNN'}
-                    </span>
+                    <div className="flex items-center space-x-1.5">
+                      <span
+                        data-testid="rppg-strength-badge"
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded-full border ${
+                          hasPulse
+                            ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-900/50'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {waveLabel}
+                      </span>
+                      <span className="text-[10px] text-slate-500 font-mono">
+                        {rppgData?.frames_processed || 0} Frames
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Clean waveform animation box — NO text typed inside */}
+                  <div className="relative h-20 w-full bg-slate-950 rounded-xl overflow-hidden border border-slate-800/80 shadow-inner">
+                    <LiveBvpWaveform rppgData={rppgData} rppgStatus={rppgStatus} />
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
               <strong>Scientific Limitation:</strong> An unavailable pulse signal does not mean the participant is fake, and an estimated pulse alone does not prove the participant is real.
@@ -1197,49 +1325,107 @@ export default function SecurityPanel({
             </div>
           </section>
 
-          {/* Section 3: Lip Movement Analysis (Step 5) */}
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
-              <div className="flex items-center space-x-2">
-                <Activity className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
-                  Lip Movement Analysis
-                </h3>
-              </div>
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border uppercase ${getStep5BadgeClass(lipTrackingLabel)}`}>
-                {lipTrackingLabel}
-              </span>
-            </div>
+          {/* Section 3: Lip & Audio Sync Analysis */}
+          {(() => {
+            const syncStatus = lipData?.audio_video_sync_status || null;
+            const syncConsistent = lipData?.sync_consistent;
+            const avCorr = typeof lipData?.av_correlation === 'number' ? lipData.av_correlation : null;
+            const avOffsetMs = typeof lipData?.estimated_av_offset_ms === 'number' ? lipData.estimated_av_offset_ms : null;
 
-            <div className="space-y-2 text-xs">
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Lip Tracking Status:</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">{lipTrackingLabel}</span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Mouth Activity:</span>
-                <span className="font-semibold text-slate-700 dark:text-slate-300">
-                  {lipReady ? lipData.mouth_activity_state : 'Insufficient Data'}
-                </span>
-              </div>
-              <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
-                <span className="text-slate-500 dark:text-slate-400">Opening / Closing Cycles:</span>
-                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                  {lipReady
-                    ? `${lipData.opening_closing_cycles} cycles (${lipData.speaking_rate_hz ?? 0} Hz)`
-                    : 'Insufficient Data'}
-                </span>
-              </div>
-              <div className="flex justify-between py-1">
-                <span className="text-slate-500 dark:text-slate-400">Mean Mouth Opening (MAR):</span>
-                <span className="font-mono text-slate-700 dark:text-slate-300">
-                  {lipReady && lipData.mean_mouth_opening !== null
-                    ? `${lipData.mean_mouth_opening} (score ${lipData.lip_movement_score ?? 0})`
-                    : 'Insufficient Data'}
-                </span>
-              </div>
-            </div>
-          </section>
+            let lipGrade = 'MEDIUM';
+            let lipGradeClass = 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800';
+            let lipGradeDetail = 'Checking audio & lip sync...';
+
+            if (backendState === 'unavailable' || lipStatus === 'unavailable' || lipData?.status === 'unavailable') {
+              lipGrade = 'MEDIUM';
+              lipGradeClass = 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/70 dark:text-rose-300 dark:border-rose-800';
+              lipGradeDetail = 'Tracking unavailable';
+            } else if (syncStatus === 'Possible Inconsistency' || syncConsistent === false) {
+              lipGrade = 'MEDIUM';
+              lipGradeClass = 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/70 dark:text-rose-300 dark:border-rose-800';
+              lipGradeDetail = avOffsetMs !== null && Math.abs(avOffsetMs) >= 250
+                ? `Mismatch / Delay (${Math.round(Math.abs(avOffsetMs))} ms)`
+                : 'Audio & lip movement out of sync';
+            } else if (syncConsistent === true && avCorr !== null && avCorr >= 0.55) {
+              lipGrade = 'HIGH';
+              lipGradeClass = 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800';
+              lipGradeDetail = `Strong alignment (r=${avCorr.toFixed(2)})`;
+            } else if (syncStatus === 'Normal' || syncConsistent === true) {
+              lipGrade = 'GOOD';
+              lipGradeClass = 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/70 dark:text-sky-300 dark:border-sky-800';
+              lipGradeDetail = avCorr !== null
+                ? `Good alignment (r=${avCorr.toFixed(2)})`
+                : 'Audio & lips aligned';
+            } else if (lipReady) {
+              lipGrade = 'MEDIUM';
+              lipGradeClass = 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800';
+              lipGradeDetail = avCorr !== null
+                ? `Stabilizing sync (r=${avCorr.toFixed(2)})`
+                : 'Collecting audio & lip overlap...';
+            }
+
+            return (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
+                <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                  <div className="flex items-center space-x-2">
+                    <Activity className="w-4 h-4 text-deepsea-700 dark:text-sky-400" />
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-deepsea-900 dark:text-white">
+                      Lip &amp; Audio Sync Analysis
+                    </h3>
+                  </div>
+                  <span
+                    data-testid="lip-sync-grade-badge"
+                    className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border uppercase tracking-wider ${lipGradeClass}`}
+                  >
+                    {lipGrade}
+                  </span>
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Audio &amp; Lip Sync Result:</span>
+                    <span className="font-bold text-slate-900 dark:text-white text-right">
+                      {lipGrade} — {lipGradeDetail}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Lip Tracking Status:</span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">{lipTrackingLabel}</span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Mouth Activity:</span>
+                    <span className="font-semibold text-slate-700 dark:text-slate-300">
+                      {lipReady ? lipData.mouth_activity_state : 'Insufficient Data'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">A/V Correlation / Offset:</span>
+                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                      {avCorr !== null
+                        ? `r=${avCorr.toFixed(2)}${avOffsetMs !== null ? ` (${avOffsetMs >= 0 ? '+' : ''}${Math.round(avOffsetMs)} ms)` : ''}`
+                        : 'Insufficient Data'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-50 dark:border-slate-800/60">
+                    <span className="text-slate-500 dark:text-slate-400">Opening / Closing Cycles:</span>
+                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                      {lipReady
+                        ? `${lipData.opening_closing_cycles} cycles (${lipData.speaking_rate_hz ?? 0} Hz)`
+                        : 'Insufficient Data'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-1">
+                    <span className="text-slate-500 dark:text-slate-400">Mean Mouth Opening (MAR):</span>
+                    <span className="font-mono text-slate-700 dark:text-slate-300">
+                      {lipReady && lipData.mean_mouth_opening !== null
+                        ? `${lipData.mean_mouth_opening} (score ${lipData.lip_movement_score ?? 0})`
+                        : 'Insufficient Data'}
+                    </span>
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
 
           {/* Section 4: Temporal Analysis (Step 5) */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-3">
@@ -1349,7 +1535,6 @@ export default function SecurityPanel({
               {isTemporalReady && temporalData?.facial_behaviour && (
                 <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-3 gap-y-1">
                   <span>Blinks: <strong>{temporalData.facial_behaviour.blink_count}</strong></span>
-                  <span>Head: <strong>{temporalData.facial_behaviour.head_movement_state}</strong></span>
                   {temporalData.facial_behaviour.lighting_adaptation_detected && (
                     <span>Lighting: <strong>Ambient Shift (Normal)</strong></span>
                   )}
@@ -1358,7 +1543,7 @@ export default function SecurityPanel({
             </div>
 
             <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
-              <strong>Scientific Limitation:</strong> Normal blinking, expressions, head movement, and lighting adaptation are tolerated as human behaviour. Blinking or tracking continuity alone cannot prove authenticity, and missing models never trigger manipulation flags.
+              <strong>Scientific Limitation:</strong> Normal blinking, expressions, and lighting adaptation are tolerated as human behaviour. Blinking or tracking continuity alone cannot prove authenticity, and missing models never trigger manipulation flags.
             </div>
           </section>
 
@@ -1441,7 +1626,7 @@ export default function SecurityPanel({
                   <div className="flex justify-between py-1">
                     <span className="text-slate-500">Risk Assessment:</span>
                     <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                      {riskLevelText} ({Math.min(displayedRisk?.active_modules_count || 0, 7)}/7 modules)
+                      {riskLevelText} ({Math.min(displayedRisk?.active_modules_count || 0, 6)}/6 modules)
                     </span>
                   </div>
                 </div>

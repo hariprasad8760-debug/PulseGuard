@@ -64,7 +64,7 @@ const threats = [
 
 const techAreas = [
   { title: 'WebRTC & Socket.IO', desc: 'Real-time peer-to-peer browser video/audio transport and room signaling.', category: 'Communication' },
-  { title: 'Computer Vision', desc: '478-point MediaPipe facial mesh, head pose continuity, and ROI segmentation.', category: 'Vision' },
+  { title: 'Computer Vision', desc: '478-point MediaPipe facial mesh and ROI segmentation.', category: 'Vision' },
   { title: 'Deepfake CNN', desc: 'Pretrained EfficientNet-B4 spatial forgery indicator classification.', category: 'AI Models' },
   { title: 'PhysNet rPPG', desc: '3D-CNN remote photoplethysmography blood volume pulse extraction.', category: 'Biometrics' },
   { title: 'Lip & A/V Sync', desc: 'Visible mouth articulation tracking synchronized with Web Audio RMS activity.', category: 'Biometrics' },
@@ -77,7 +77,6 @@ const pipelineSteps = [
   'Facial Landmarks',
   'PhysNet rPPG Pulse',
   'Deepfake CNN',
-  'Head Rotation',
   'Lip & Audio Sync',
   'Temporal Consistency',
   'Overall Risk Review'

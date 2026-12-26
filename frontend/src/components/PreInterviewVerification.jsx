@@ -27,7 +27,12 @@ export default function PreInterviewVerification({
   onCancel
 }) {
   const roomCode = roomData?.roomCode || 'default';
-  const participantId = candidateName || roomData?.userName || 'candidate';
+  const resolvedCandidateName = roomData?.userName || candidateName || 'Candidate';
+  const participantId =
+    roomData?.participantId ||
+    roomData?.clientSessionId ||
+    resolvedCandidateName ||
+    'candidate';
 
   // 'consent' | 'voice' | 'complete'
   const [stage, setStage] = useState('consent');
@@ -43,6 +48,8 @@ export default function PreInterviewVerification({
   const [voiceFeedback, setVoiceFeedback] = useState('');
   const [voiceLevelPct, setVoiceLevelPct] = useState(0);
   const [recordSeconds, setRecordSeconds] = useState(0);
+  const [activeVoiceSeconds, setActiveVoiceSeconds] = useState(0);
+  const [voiceAnalysisResult, setVoiceAnalysisResult] = useState(null);
 
   const streamRef = useRef(null);
   const completedCleanlyRef = useRef(false);
@@ -51,8 +58,10 @@ export default function PreInterviewVerification({
   const audioChunksRef = useRef([]);
   const isRecordingVoiceRef = useRef(false);
   const voiceTimerRef = useRef(null);
+  const enterCallTimerRef = useRef(null);
+  const activeVoiceSecRef = useRef(0);
 
-  const voiceSentence = buildVoicePromptSentence(candidateName || roomData?.userName);
+  const voiceSentence = buildVoicePromptSentence(resolvedCandidateName);
 
   const stopAudioCapture = useCallback(() => {
     isRecordingVoiceRef.current = false;
@@ -66,9 +75,17 @@ export default function PreInterviewVerification({
     }
   }, []);
 
+  const clearEnterCallTimer = useCallback(() => {
+    if (enterCallTimerRef.current) {
+      clearTimeout(enterCallTimerRef.current);
+      enterCallTimerRef.current = null;
+    }
+  }, []);
+
   // Cleanup ONLY if verification was aborted before entering the video call
   useEffect(() => {
     return () => {
+      clearEnterCallTimer();
       stopAudioCapture();
       if (!completedCleanlyRef.current && streamRef.current) {
         streamRef.current.getTracks().forEach((t) => {
@@ -77,7 +94,7 @@ export default function PreInterviewVerification({
         streamRef.current = null;
       }
     };
-  }, [stopAudioCapture]);
+  }, [clearEnterCallTimer, stopAudioCapture]);
 
   const handleCancelAll = async () => {
     completedCleanlyRef.current = false;
@@ -142,14 +159,24 @@ export default function PreInterviewVerification({
   };
 
   // ── Voice Baseline Capture & Encoding (reuses local audio track) ─────
+  const proceedToCallNow = useCallback(() => {
+    clearEnterCallTimer();
+    completedCleanlyRef.current = true;
+    if (onVerificationComplete && streamRef.current) {
+      onVerificationComplete(streamRef.current);
+    }
+  }, [clearEnterCallTimer, onVerificationComplete]);
+
   const submitRecordedVoice = useCallback(async (chunksSnapshot, sampleRateHz) => {
     stopAudioCapture();
+    clearEnterCallTimer();
     setVoiceRecordingState('analyzing');
-    setVoiceFeedback('Analyzing vocal characteristics & speaker embedding...');
+    setVoiceFeedback('Extracting vocal clarity, pitch profile & 256-dim speaker baseline...');
 
     const merged = mergeFloat32Chunks(chunksSnapshot);
     if (merged.length < sampleRateHz * 1.2) {
       setVoiceRecordingState('retry');
+      setVoiceAnalysisResult(null);
       setVoiceFeedback('Recording was too short. Please read the entire sentence clearly.');
       return;
     }
@@ -158,21 +185,25 @@ export default function PreInterviewVerification({
     const res = await enrollVoiceBaseline({
       session_id: roomCode,
       participant_id: participantId,
-      candidate_name: candidateName || roomData?.userName || participantId,
+      candidate_name: resolvedCandidateName,
       sample_rate: sampleRateHz,
       pcm_f32_base64: b64
     });
+
+    if (res.success && res.data) {
+      setVoiceAnalysisResult(res.data);
+    }
 
     if (res.success && res.data?.baseline_recorded) {
       setVoiceRecordingState('recorded');
       setVoiceFeedback('Voice Baseline Successfully Recorded');
       setStage('complete');
       completedCleanlyRef.current = true;
-      setTimeout(() => {
+      enterCallTimerRef.current = setTimeout(() => {
         if (onVerificationComplete && streamRef.current) {
           onVerificationComplete(streamRef.current);
         }
-      }, 1100);
+      }, 2200);
     } else if (res.data?.status === 'error') {
       setVoiceRecordingState('unavailable');
       setVoiceFeedback(
@@ -187,7 +218,7 @@ export default function PreInterviewVerification({
           'Unable to establish a clear voice baseline. Please read the sentence clearly and retry.'
       );
     }
-  }, [candidateName, onVerificationComplete, participantId, roomCode, roomData?.userName, stopAudioCapture]);
+  }, [clearEnterCallTimer, onVerificationComplete, participantId, resolvedCandidateName, roomCode, stopAudioCapture]);
 
   const startVoiceRecording = () => {
     if (!streamRef.current) return;
@@ -198,19 +229,29 @@ export default function PreInterviewVerification({
       return;
     }
 
+    clearEnterCallTimer();
     stopAudioCapture();
+    completedCleanlyRef.current = false;
+    setStage('voice');
     audioChunksRef.current = [];
+    activeVoiceSecRef.current = 0;
+    setVoiceAnalysisResult(null);
     setVoiceFeedback('');
     setRecordSeconds(0);
+    setActiveVoiceSeconds(0);
     setVoiceRecordingState('recording');
     isRecordingVoiceRef.current = true;
 
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
       audioCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(streamRef.current);
       const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const sr = ctx.sampleRate || 16000;
 
       processor.onaudioprocess = (ev) => {
         if (!isRecordingVoiceRef.current) return;
@@ -219,6 +260,10 @@ export default function PreInterviewVerification({
         copy.set(input);
         audioChunksRef.current.push(copy);
         const rms = computeAudioRms(copy);
+        if (rms >= 0.012) {
+          activeVoiceSecRef.current += copy.length / sr;
+          setActiveVoiceSeconds(Number(activeVoiceSecRef.current.toFixed(1)));
+        }
         setVoiceLevelPct(Math.min(100, Math.round(rms * 420)));
       };
 
@@ -229,12 +274,11 @@ export default function PreInterviewVerification({
       processor.connect(zeroGain);
       zeroGain.connect(ctx.destination);
 
-      const sr = ctx.sampleRate || 16000;
       let elapsed = 0;
       voiceTimerRef.current = setInterval(() => {
         elapsed += 0.25;
         setRecordSeconds(elapsed);
-        if (elapsed >= 4.5) {
+        if (elapsed >= 5.5) {
           const snapshot = [...audioChunksRef.current];
           submitRecordedVoice(snapshot, sr);
         }
@@ -380,11 +424,17 @@ export default function PreInterviewVerification({
                     <Mic className={`w-3.5 h-3.5 ${voiceRecordingState === 'recording' ? 'text-rose-400 animate-pulse' : 'text-sky-400'}`} />
                     <span>
                       {voiceRecordingState === 'recording'
-                        ? `Recording (${recordSeconds.toFixed(1)}s / 4.5s)...`
+                        ? `Recording (${recordSeconds.toFixed(1)}s / 5.5s) · Speech: ${activeVoiceSeconds.toFixed(1)}s`
                         : 'Microphone Input Level'}
                     </span>
                   </span>
-                  <span>{voiceRecordingState === 'recording' ? 'Listening' : 'Ready'}</span>
+                  <span className={activeVoiceSeconds >= 1.6 ? 'text-emerald-400 font-semibold' : ''}>
+                    {voiceRecordingState === 'recording'
+                      ? (activeVoiceSeconds >= 1.6 ? 'Clear Speech Captured' : 'Speak Clearly...')
+                      : voiceRecordingState === 'recorded'
+                      ? 'Analyzed'
+                      : 'Ready'}
+                  </span>
                 </div>
                 <div className="w-full h-2.5 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
                   <div
@@ -394,11 +444,82 @@ export default function PreInterviewVerification({
                 </div>
               </div>
 
+              {/* Acoustic Clarity Diagnostic Metrics Card */}
+              {voiceAnalysisResult && (
+                <div
+                  data-testid="pre-voice-clarity-card"
+                  className="max-w-xl mx-auto p-4 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-3"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold uppercase tracking-wider text-sky-400">
+                      Pre-Interview Voice Analysis
+                    </span>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full font-bold ${
+                        voiceAnalysisResult.baseline_recorded
+                          ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300'
+                          : 'bg-amber-500/15 border border-amber-500/40 text-amber-300'
+                      }`}
+                    >
+                      {voiceAnalysisResult.clarity_label || 'Analyzed'} ({voiceAnalysisResult.clarity_score_pct ?? 0}%)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800/80">
+                      <div className="text-[10px] text-slate-400 uppercase font-semibold">Active Speech</div>
+                      <div className="text-sm font-extrabold text-white mt-0.5">
+                        {(voiceAnalysisResult.active_speech_seconds ?? 0).toFixed(2)}s
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800/80">
+                      <div className="text-[10px] text-slate-400 uppercase font-semibold">Signal Clarity (SNR)</div>
+                      <div className="text-sm font-extrabold text-emerald-300 mt-0.5">
+                        {(voiceAnalysisResult.snr_db ?? 0).toFixed(1)} dB
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800/80">
+                      <div className="text-[10px] text-slate-400 uppercase font-semibold">Vocal Pitch (F0)</div>
+                      <div className="text-sm font-extrabold text-sky-300 mt-0.5">
+                        {voiceAnalysisResult.estimated_pitch_hz
+                          ? `${Math.round(voiceAnalysisResult.estimated_pitch_hz)} Hz`
+                          : 'Captured'}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800/80">
+                      <div className="text-[10px] text-slate-400 uppercase font-semibold">Voiceprint Dim</div>
+                      <div className="text-sm font-extrabold text-white mt-0.5">
+                        {voiceAnalysisResult.embedding_dim || 256}-D GE2E
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Status Feedback */}
               {voiceRecordingState === 'recorded' || stage === 'complete' ? (
-                <div className="p-4 rounded-2xl bg-emerald-950/70 border border-emerald-500/50 text-emerald-200 flex items-center justify-center space-x-2.5 text-sm font-bold">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-400" />
-                  <span>Voice Baseline Successfully Recorded</span>
+                <div className="space-y-3">
+                  <div className="p-4 rounded-2xl bg-emerald-950/70 border border-emerald-500/50 text-emerald-200 flex items-center justify-center space-x-2.5 text-sm font-bold">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+                    <span>Voice Baseline Successfully Recorded — Entering Call...</span>
+                  </div>
+                  <div className="flex items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={startVoiceRecording}
+                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center space-x-1.5 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Re-record Voice</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={proceedToCallNow}
+                      className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold flex items-center space-x-1.5 cursor-pointer transition-colors"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Join Call Now</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <>

@@ -6,13 +6,23 @@ extract bounding boxes, and locate forehead/cheek Regions of Interest (ROI).
 import os
 import time
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import cv2
 import numpy as np
 
-import mediapipe as mp
-from mediapipe.tasks import python
-from mediapipe.tasks.python import vision
+from app.models.tflite_face_runner import TFLiteFaceLandmarkerFallback
+
+try:
+    import mediapipe as mp
+    from mediapipe.tasks import python
+    from mediapipe.tasks.python import vision
+    MEDIAPIPE_IMPORT_OK = True
+except Exception as exc:  # pragma: no cover - DLL/import fallback
+    mp = None  # type: ignore[assignment]
+    python = None  # type: ignore[assignment]
+    vision = None  # type: ignore[assignment]
+    MEDIAPIPE_IMPORT_OK = False
+    logging.getLogger("pulseguard.face_service").warning("MediaPipe import unavailable: %s", exc)
 
 logger = logging.getLogger("pulseguard.face_service")
 
@@ -26,13 +36,15 @@ class FaceDetectionService:
 
     def __init__(self, model_path: Optional[str] = None):
         self.model_path = model_path or MODEL_PATH
-        self.detector: Optional[vision.FaceLandmarker] = None
+        self.detector: Optional[Any] = None
+        self.fallback_runner: Optional[TFLiteFaceLandmarkerFallback] = None
+        self.backend_mode: str = "uninitialized"
         self.is_initialized: bool = False
         self.status: str = "initializing"
 
     def initialize(self) -> bool:
-        """Initializes the MediaPipe FaceLandmarker model once."""
-        if self.is_initialized and self.detector is not None:
+        """Initializes the MediaPipe FaceLandmarker model (or PyTorch TFLite fallback if DLL blocked)."""
+        if self.is_initialized and (self.detector is not None or self.fallback_runner is not None):
             return True
 
         if not os.path.exists(self.model_path):
@@ -40,25 +52,46 @@ class FaceDetectionService:
             self.status = "model_missing"
             return False
 
+        if MEDIAPIPE_IMPORT_OK:
+            try:
+                base_options = python.BaseOptions(model_asset_path=self.model_path)
+                options = vision.FaceLandmarkerOptions(
+                    base_options=base_options,
+                    output_face_blendshapes=False,
+                    output_facial_transformation_matrixes=False,
+                    num_faces=4,
+                    min_face_detection_confidence=0.5,
+                    min_face_presence_confidence=0.5,
+                    min_tracking_confidence=0.5
+                )
+                self.detector = vision.FaceLandmarker.create_from_options(options)
+                self.fallback_runner = None
+                self.backend_mode = "mediapipe"
+                self.is_initialized = True
+                self.status = "active"
+                logger.info("MediaPipe FaceLandmarker initialized successfully from %s", self.model_path)
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "Native MediaPipe runtime unavailable (%s); initializing PyTorch TFLite FaceLandmarker runner.",
+                    exc,
+                )
+
         try:
-            base_options = python.BaseOptions(model_asset_path=self.model_path)
-            options = vision.FaceLandmarkerOptions(
-                base_options=base_options,
-                output_face_blendshapes=False,
-                output_facial_transformation_matrixes=False,
+            self.fallback_runner = TFLiteFaceLandmarkerFallback(
+                task_path=self.model_path,
                 num_faces=4,
                 min_face_detection_confidence=0.5,
                 min_face_presence_confidence=0.5,
-                min_tracking_confidence=0.5
             )
-            self.detector = vision.FaceLandmarker.create_from_options(options)
-
+            self.detector = None
+            self.backend_mode = "tflite_torch"
             self.is_initialized = True
             self.status = "active"
-            logger.info("MediaPipe FaceLandmarker initialized successfully from %s", self.model_path)
+            logger.info("TFLite FaceLandmarker fallback initialized successfully from %s", self.model_path)
             return True
         except Exception as exc:
-            logger.exception("Failed to initialize MediaPipe FaceLandmarker: %s", exc)
+            logger.exception("Failed to initialize FaceLandmarker service: %s", exc)
             self.status = "error"
             self.is_initialized = False
             return False
@@ -137,12 +170,20 @@ class FaceDetectionService:
                 "message": f"Color conversion error: {str(exc)}"
             }
 
-        # 2. Run MediaPipe Detection
+        # 2. Run Detection (Native MediaPipe or PyTorch TFLite fallback)
+        face_landmarks_list: List[List[Tuple[float, float, float]]] = []
         try:
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-            detection_result = self.detector.detect(mp_image)
+            if self.detector is not None:
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+                detection_result = self.detector.detect(mp_image)
+                for raw_lms in (detection_result.face_landmarks or []):
+                    face_landmarks_list.append([(float(lm.x), float(lm.y), float(lm.z)) for lm in raw_lms])
+            elif self.fallback_runner is not None:
+                face_landmarks_list = self.fallback_runner.detect_rgb(rgb_frame)
+            else:
+                raise RuntimeError("No active face detector backend available.")
         except Exception as exc:
-            logger.exception("MediaPipe detection inference failed: %s", exc)
+            logger.exception("Face detection inference failed: %s", exc)
             return {
                 "status": "error",
                 "face_detected": False,
@@ -150,8 +191,6 @@ class FaceDetectionService:
                 "faces": [],
                 "message": f"Inference error: {str(exc)}"
             }
-
-        face_landmarks_list = detection_result.face_landmarks
 
         if not face_landmarks_list:
             return {
@@ -166,8 +205,8 @@ class FaceDetectionService:
         faces: List[Dict[str, Any]] = []
 
         for face_lms in face_landmarks_list:
-            xs = [lm.x for lm in face_lms]
-            ys = [lm.y for lm in face_lms]
+            xs = [pt[0] for pt in face_lms]
+            ys = [pt[1] for pt in face_lms]
 
             min_x = max(0.0, float(min(xs)))
             max_x = min(1.0, float(max(xs)))
@@ -179,8 +218,8 @@ class FaceDetectionService:
 
             # Store serialized landmark points
             landmarks_data = [
-                {"x": round(float(lm.x), 4), "y": round(float(lm.y), 4), "z": round(float(lm.z), 4)}
-                for lm in face_lms
+                {"x": round(float(pt[0]), 4), "y": round(float(pt[1]), 4), "z": round(float(pt[2]), 4)}
+                for pt in face_lms
             ]
 
             # Key regions for rPPG and liveness analysis
@@ -191,10 +230,10 @@ class FaceDetectionService:
             key_regions = {}
             if len(face_lms) > 454:
                 key_regions = {
-                    "forehead": {"x": round(float(face_lms[10].x), 4), "y": round(float(face_lms[10].y), 4)},
-                    "left_cheek": {"x": round(float(face_lms[234].x), 4), "y": round(float(face_lms[234].y), 4)},
-                    "right_cheek": {"x": round(float(face_lms[454].x), 4), "y": round(float(face_lms[454].y), 4)},
-                    "nose_tip": {"x": round(float(face_lms[1].x), 4), "y": round(float(face_lms[1].y), 4)}
+                    "forehead": {"x": round(float(face_lms[10][0]), 4), "y": round(float(face_lms[10][1]), 4)},
+                    "left_cheek": {"x": round(float(face_lms[234][0]), 4), "y": round(float(face_lms[234][1]), 4)},
+                    "right_cheek": {"x": round(float(face_lms[454][0]), 4), "y": round(float(face_lms[454][1]), 4)},
+                    "nose_tip": {"x": round(float(face_lms[1][0]), 4), "y": round(float(face_lms[1][1]), 4)}
                 }
 
             faces.append({
@@ -238,9 +277,16 @@ class FaceDetectionService:
             except Exception:
                 pass
             self.detector = None
+        if self.fallback_runner:
+            try:
+                self.fallback_runner.close()
+            except Exception:
+                pass
+            self.fallback_runner = None
+        self.backend_mode = "uninitialized"
         self.is_initialized = False
         self.status = "closed"
-        logger.info("MediaPipe FaceLandmarker resources released.")
+        logger.info("FaceLandmarker resources released.")
 
 
 face_service = FaceDetectionService()

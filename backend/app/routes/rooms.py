@@ -105,6 +105,7 @@ def _is_user_blocked_from_room(
     user_id: int,
     *,
     client_session_id: Optional[str] = None,
+    display_name: Optional[str] = None,
     same_account_candidate: bool = False,
 ) -> bool:
     q = db.query(RoomParticipant.id).filter(
@@ -115,9 +116,16 @@ def _is_user_blocked_from_room(
     )
     if same_account_candidate:
         clean_csid = (client_session_id or "").strip()
-        if not clean_csid:
+        clean_name = (display_name or "").strip().lower()
+        from sqlalchemy import func, or_
+        conds = []
+        if clean_csid:
+            conds.append(RoomParticipant.client_session_id == clean_csid)
+        if clean_name:
+            conds.append(func.lower(RoomParticipant.display_name) == clean_name)
+        if not conds:
             return False
-        q = q.filter(RoomParticipant.client_session_id == clean_csid)
+        q = q.filter(or_(*conds))
     return q.first() is not None
 
 
@@ -150,7 +158,6 @@ def _get_validated_active_target(db: Session, room: InterviewRoom) -> Optional[R
             RoomParticipant.participant_role != "host",
             RoomParticipant.is_active.is_(True),
             RoomParticipant.is_blocked.is_(False),
-            RoomParticipant.can_view_security.is_(True),
         )
         .first()
     )
@@ -406,6 +413,7 @@ async def join_room(
         room.id,
         current_user.id,
         client_session_id=clean_csid,
+        display_name=clean_name,
         same_account_candidate=is_creator,
     ):
         raise HTTPException(
@@ -658,6 +666,7 @@ async def leave_room(
 async def validate_room_code(
     room_code: str,
     client_session_id: Optional[str] = Query(default=None),
+    user_name: Optional[str] = Query(default=None),
     force_participant: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -678,12 +687,14 @@ async def validate_room_code(
     is_creator = current_user.id == room.creator_id
     is_host = bool(is_creator and not force_participant)
     clean_csid = (client_session_id or "").strip() or None
+    clean_name = (user_name or "").strip() or None
 
     if not is_host and _is_user_blocked_from_room(
         db,
         room.id,
         current_user.id,
         client_session_id=clean_csid,
+        display_name=clean_name,
         same_account_candidate=is_creator,
     ):
         raise HTTPException(
@@ -965,10 +976,6 @@ async def update_room_security_permission(
     new_flag = bool(payload.can_view_security)
     for row in member_rows:
         row.can_view_security = new_flag
-        if not new_flag:
-            uid = _ensure_row_uid(db, row)
-            if room_analysis_controller.clear_if_matches(room.room_code, uid):
-                _reset_participant_ai_buffers(room.room_code, uid)
     db.commit()
     active_target_row = _get_validated_active_target(db, room)
 
@@ -1160,20 +1167,10 @@ async def set_active_analysis_target(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Candidate {clean_pid} was not found in room {room.room_code}.",
         )
-    if member.participant_role == "host":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Only joined candidates with AI security permission can be selected for candidate analysis.",
-        )
     if member.is_blocked or not member.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"{member.display_name} ({clean_pid}) is no longer active or has been blocked.",
-        )
-    if not member.can_view_security:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Grant AI security permission to {member.display_name} ({clean_pid}) before running live analysis.",
         )
 
     prev_pid = room_analysis_controller.set_active_target(room.room_code, clean_pid)

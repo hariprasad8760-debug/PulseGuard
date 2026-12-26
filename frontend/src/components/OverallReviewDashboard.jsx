@@ -11,7 +11,6 @@ export const CORE_MODEL_KEYS = [
 ];
 
 export const TEMPORAL_MODEL_KEYS = [
-  'head_rotation',
   'lip_movement',
   'temporal_analysis'
 ];
@@ -152,8 +151,7 @@ export function resolveAllModuleStatuses({
     { key: 'facial_landmarks', name: 'Facial Landmark Tracking', apiKey: 'face_detection', optionKey: 'face_liveness' },
     { key: 'rppg', name: 'PhysNet rPPG', apiKey: 'rppg', optionKey: 'face_liveness' },
     { key: 'deepfake_cnn', name: 'Deepfake CNN Detection', apiKey: 'deepfake_detection', optionKey: 'deepfake' },
-    { key: 'head_rotation', name: 'Head Rotation Analysis', apiKey: 'temporal_analysis', optionKey: 'temporal' },
-    { key: 'lip_movement', name: 'Lip Movement Analysis', apiKey: 'lip_analysis', optionKey: 'lip' },
+    { key: 'lip_movement', name: 'Lip & Audio Sync Analysis', apiKey: 'lip_analysis', optionKey: 'lip' },
     { key: 'temporal_analysis', name: 'Temporal Analysis', apiKey: 'temporal_analysis', optionKey: 'temporal' }
   ];
 
@@ -253,17 +251,6 @@ export function resolveAllModuleStatuses({
             deepfakeData?.prediction === 'Inconclusive' ? 'Limited' : 'Insufficient Data',
             deepfakeData?.prediction === 'Inconclusive' ? 'Boundary prediction' : 'Awaiting face crop'
           );
-        }
-        break;
-      }
-      case 'head_rotation': {
-        const headState = temporalData?.facial_behaviour?.head_movement_state;
-        if (temporalStatus === 'unavailable' || temporalData?.status === 'error') {
-          byKey[key] = makeStatusItem(key, name, 'red', 'Unavailable', 'Head pose unavailable');
-        } else if (temporalData?.status === 'success' && headState && headState !== 'Insufficient Data') {
-          byKey[key] = makeStatusItem(key, name, 'green', 'Active', headState);
-        } else {
-          byKey[key] = makeStatusItem(key, name, 'yellow', 'Insufficient Data', 'Collecting pose samples');
         }
         break;
       }

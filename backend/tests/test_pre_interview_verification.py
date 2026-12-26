@@ -72,6 +72,9 @@ def test_voice_baseline_and_speaker_verification():
         assert ed["embedding_dim"] == 256
         assert ed["model_name"] == "Resemblyzer GE2E"
         assert ed["message"] == "Voice Baseline Successfully Recorded"
+        assert ed["clarity_score_pct"] >= 60
+        assert ed["clarity_label"] in ("Crystal Clear", "Clear Voice Baseline", "Acceptable Clarity")
+        assert ed["candidate_name"] == "Alex Vance"
 
         # 3. Natural loudness, speed & pitch variation from same speaker -> verified, NO false alert
         spk_a_var = _synth_voice_pcm_b64(126.0, [(510, 125), (1470, 185), (2460, 225)], dur=2.5, gain=0.70, speed=1.4, vibrato=0.04)
@@ -82,6 +85,9 @@ def test_voice_baseline_and_speaker_verification():
         assert same_res.status_code == 200
         sd = same_res.json()
         assert sd["verified"] is True
+        assert sd["voice_match_detected"] is True
+        assert sd["match_label"] == "Voice Matched"
+        assert sd["similarity_pct"] >= 65
         assert sd["should_alert"] is False
         assert sd["similarity_score"] >= 0.65
 
@@ -111,6 +117,8 @@ def test_voice_baseline_and_speaker_verification():
         m2 = client.post("/api/voice/verify", json={"session_id": sid, "participant_id": pid, "sample_rate": 16000, "pcm_f32_base64": spk_b_diff})
         d2 = m2.json()
         assert d2["status"] == "mismatch"
+        assert d2["voice_match_detected"] is False
+        assert d2["match_label"] == "Other Voice Detected"
         assert d2["should_alert"] is True
         assert d2["alert_type"] == "speaker_mismatch"
         assert d2["alert_message"] == "Voice Alert: The detected speaker voice does not match the initial voice baseline."

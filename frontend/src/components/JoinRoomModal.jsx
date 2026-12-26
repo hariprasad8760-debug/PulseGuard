@@ -41,7 +41,9 @@ export default function JoinRoomModal({ isOpen, onClose, onRoomJoined }) {
         // Specific error matching requirements:
         // "Invalid room code. Please check and try again."
         // "This room is already full."
-        if (response?.error === 'room_full') {
+        if (response?.error === 'user_blocked') {
+          setErrorMessage(response?.message || 'You have been blocked by the host from joining this room.');
+        } else if (response?.error === 'room_full') {
           setErrorMessage('This room is already full.');
         } else if (response?.error === 'invalid_code') {
           setErrorMessage('Invalid room code. Please check and try again.');

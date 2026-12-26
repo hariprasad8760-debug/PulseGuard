@@ -783,8 +783,8 @@ export async function fetchInterviewDetail(interviewId) {
 export const INTERVIEW_ANALYSIS_OPTIONS = [
   { key: 'face_liveness', label: 'Face & PhysNet rPPG Liveness', shortLabel: 'Face & Liveness' },
   { key: 'deepfake', label: 'Deepfake CNN Detection', shortLabel: 'Deepfake CNN' },
-  { key: 'temporal', label: 'Temporal & Head Pose Analysis', shortLabel: 'Temporal & Head' },
-  { key: 'lip', label: 'Lip Movement Analysis', shortLabel: 'Lip Movement' },
+  { key: 'temporal', label: 'Temporal Analysis', shortLabel: 'Temporal Analysis' },
+  { key: 'lip', label: 'Lip & Audio Sync Analysis', shortLabel: 'Lip & Audio Sync' },
   { key: 'screen', label: 'Screen Analysis', shortLabel: 'Screen Analysis' },
   { key: 'voice', label: 'Voice Baseline & Voice Alerts', shortLabel: 'Voice Analysis' }
 ];

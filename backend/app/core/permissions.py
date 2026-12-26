@@ -228,22 +228,11 @@ def verify_active_analysis_target(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Participant {cleaned_pid} was not found in room {cleaned_code}.",
         )
-    if member.participant_role == "host":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Candidate AI analysis target must be a joined candidate, not the host.",
-        )
     if member.is_blocked or not member.is_active:
         room_analysis_controller.clear_if_matches(cleaned_code, cleaned_pid)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Participant {cleaned_pid} is no longer active or has been blocked.",
-        )
-    if not member.can_view_security:
-        room_analysis_controller.clear_if_matches(cleaned_code, cleaned_pid)
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"AI security monitoring permission is disabled for participant {cleaned_pid}.",
         )
 
     active_pid = room_analysis_controller.get_active_target(cleaned_code)

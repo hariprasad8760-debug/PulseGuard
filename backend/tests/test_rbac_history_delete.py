@@ -452,16 +452,18 @@ def test_same_account_participants_and_single_target_analysis():
             headers=host_hdr,
         ).status_code == 403
 
-        # 5. Single-target active analysis enforcement
-        # Cannot select unpermitted candidate or host
-        assert client.post(f"/api/rooms/{code}/active-analysis-target", json={"target_participant_id": pid_a}, headers=host_hdr).status_code == 403
-        assert client.post(f"/api/rooms/{code}/active-analysis-target", json={"target_participant_id": host_pid}, headers=host_hdr).status_code == 400
+        # 5. Single-target active candidate screen selection enforcement (Host selects ANY active non-blocked candidate screen)
+        # Host can select self for self-analysis (200), cannot select blocked candidate (403); unprivileged candidate still cannot call AI risk endpoint directly
+        sel_self = client.post(f"/api/rooms/{code}/active-analysis-target", json={"target_participant_id": host_pid}, headers=host_hdr)
+        assert sel_self.status_code == 200 and sel_self.json()["active_participant_id"] == host_pid
+        assert client.post(f"/api/rooms/{code}/active-analysis-target", json={"target_participant_id": same_pid2}, headers=host_hdr).status_code == 403
+        assert client.post(
+            "/api/risk/assess",
+            json={"session_id": code, "participant_id": pid_a, "participant_name": "Cand Alpha", "role": "candidate"},
+            headers=ca_hdr,
+        ).status_code == 403
 
-        # Grant AI security permission to Candidate A and Candidate B individually
-        assert client.post(f"/api/rooms/{code}/permissions", json={"target_participant_id": pid_a, "can_view_security": True}, headers=host_hdr).status_code == 200
-        assert client.post(f"/api/rooms/{code}/permissions", json={"target_participant_id": pid_b, "can_view_security": True}, headers=host_hdr).status_code == 200
-
-        # Select Candidate A -> A succeeds (200), B is rejected (409)
+        # Select Candidate A directly (without needing Access Privilege ON for candidate viewer) -> A succeeds (200), B is rejected (409)
         sel_a = client.post(f"/api/rooms/{code}/active-analysis-target", json={"target_participant_id": pid_a}, headers=host_hdr)
         assert sel_a.status_code == 200 and sel_a.json()["active_participant_id"] == pid_a
 
@@ -491,10 +493,10 @@ def test_same_account_participants_and_single_target_analysis():
             headers=host_hdr,
         ).status_code == 409
 
-        # Revoke Candidate B permission -> active target auto-clears & B returns 403
-        rev_b = client.post(f"/api/rooms/{code}/permissions", json={"target_participant_id": pid_b, "can_view_security": False}, headers=host_hdr)
-        assert rev_b.status_code == 200
-        assert rev_b.json()["active_analysis_target_id"] is None
+        # Cut Candidate B -> active target auto-clears & B returns 403
+        kick_b = client.post(f"/api/rooms/{code}/kick", json={"target_participant_id": pid_b}, headers=host_hdr)
+        assert kick_b.status_code == 200
+        assert kick_b.json()["active_analysis_target_id"] is None
         assert client.get(f"/api/rooms/{code}/active-analysis-target", headers=host_hdr).json()["active_participant_id"] is None
         assert client.post(
             "/api/risk/assess",

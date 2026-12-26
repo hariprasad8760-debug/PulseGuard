@@ -35,11 +35,45 @@ MIN_SNR_DB_VERIFY = 5.5
 MAX_CLIPPING_RATIO = 0.12
 MIN_RMS_LEVEL = 0.005
 
-SIMILARITY_MATCH_THRESHOLD = 0.65
-SIMILARITY_MISMATCH_THRESHOLD = 0.59
+SIMILARITY_MATCH_THRESHOLD = 0.68
+SIMILARITY_MISMATCH_THRESHOLD = 0.63
+PITCH_SHIFT_MISMATCH_RATIO = 0.28
+CENTROID_SHIFT_MISMATCH_RATIO = 0.35
 MISMATCH_REQUIRED_SEGMENTS = 2
 POOR_AUDIO_REQUIRED_SEGMENTS = 2
 DEFAULT_ALERT_COOLDOWN_MS = 15000.0
+
+
+def _compute_clarity_profile(
+    snr_db: float,
+    active_sec: float,
+    rms_lvl: float,
+    clip_ratio: float,
+    min_speech_sec: float,
+) -> tuple[int, str]:
+    """Compute a real acoustic clarity percentage (0-100) and diagnostic label."""
+    if rms_lvl < MIN_RMS_LEVEL:
+        return 0, "Silence"
+    snr_component = max(0.0, min(1.0, (snr_db - 4.0) / 18.0)) * 55.0
+    dur_component = max(0.0, min(1.0, active_sec / max(min_speech_sec, 0.75))) * 30.0
+    clean_component = 0.0
+    if clip_ratio < 0.02 and rms_lvl >= 0.015:
+        clean_component = 15.0
+    elif clip_ratio < MAX_CLIPPING_RATIO:
+        clean_component = max(0.0, 15.0 * (1.0 - (clip_ratio / MAX_CLIPPING_RATIO)))
+    score = int(round(max(0.0, min(100.0, snr_component + dur_component + clean_component))))
+
+    if clip_ratio >= MAX_CLIPPING_RATIO:
+        return score, "Microphone Clipped"
+    if snr_db < MIN_SNR_DB_VERIFY:
+        return score, "Background Noise High"
+    if active_sec < min_speech_sec:
+        return score, "Speech Too Short"
+    if score >= 80:
+        return score, "Crystal Clear"
+    if score >= 60:
+        return score, "Clear Voice Baseline"
+    return score, "Acceptable Clarity"
 
 
 def decode_audio_payload(
@@ -123,13 +157,22 @@ class VoiceVerificationService:
         snr_db = metrics["snr_db"]
         clip_ratio = metrics["clipping_ratio"]
         rms_lvl = metrics["rms_level"]
+        clarity_pct, clarity_label = _compute_clarity_profile(
+            snr_db, active_sec, rms_lvl, clip_ratio, MIN_ENROLL_SPEECH_SECONDS
+        )
 
         if rms_lvl < MIN_RMS_LEVEL or active_sec < MIN_ENROLL_SPEECH_SECONDS:
             return {
                 "status": "retry",
                 "baseline_recorded": False,
+                "candidate_name": candidate_name or participant_id,
                 "active_speech_seconds": active_sec,
                 "snr_db": snr_db,
+                "rms_level": rms_lvl,
+                "clipping_ratio": clip_ratio,
+                "clarity_score_pct": clarity_pct,
+                "clarity_label": "Too Quiet" if rms_lvl < MIN_RMS_LEVEL else clarity_label,
+                "sample_rate_hz": TARGET_SAMPLE_RATE,
                 "estimated_pitch_hz": metrics["estimated_pitch_hz"],
                 "spectral_centroid_hz": metrics["spectral_centroid_hz"],
                 "message": "Voice sample too short or quiet. Please read the full sentence clearly into your microphone.",
@@ -139,8 +182,14 @@ class VoiceVerificationService:
             return {
                 "status": "retry",
                 "baseline_recorded": False,
+                "candidate_name": candidate_name or participant_id,
                 "active_speech_seconds": active_sec,
                 "snr_db": snr_db,
+                "rms_level": rms_lvl,
+                "clipping_ratio": clip_ratio,
+                "clarity_score_pct": clarity_pct,
+                "clarity_label": clarity_label,
+                "sample_rate_hz": TARGET_SAMPLE_RATE,
                 "estimated_pitch_hz": metrics["estimated_pitch_hz"],
                 "spectral_centroid_hz": metrics["spectral_centroid_hz"],
                 "message": "Microphone audio is heavily clipped/distorted. Please lower mic input level slightly and retry.",
@@ -150,8 +199,14 @@ class VoiceVerificationService:
             return {
                 "status": "retry",
                 "baseline_recorded": False,
+                "candidate_name": candidate_name or participant_id,
                 "active_speech_seconds": active_sec,
                 "snr_db": snr_db,
+                "rms_level": rms_lvl,
+                "clipping_ratio": clip_ratio,
+                "clarity_score_pct": clarity_pct,
+                "clarity_label": "Background Noise High",
+                "sample_rate_hz": TARGET_SAMPLE_RATE,
                 "estimated_pitch_hz": metrics["estimated_pitch_hz"],
                 "spectral_centroid_hz": metrics["spectral_centroid_hz"],
                 "message": "Background noise is too high to record a reliable voice baseline. Please move to a quieter spot and retry.",
@@ -162,6 +217,7 @@ class VoiceVerificationService:
             return {
                 "status": "error",
                 "baseline_recorded": False,
+                "candidate_name": candidate_name or participant_id,
                 "message": "Speaker verification encoder is currently unavailable.",
             }
 
@@ -184,8 +240,14 @@ class VoiceVerificationService:
         return {
             "status": "enrolled",
             "baseline_recorded": True,
+            "candidate_name": candidate_name or participant_id,
             "active_speech_seconds": active_sec,
             "snr_db": snr_db,
+            "rms_level": rms_lvl,
+            "clipping_ratio": clip_ratio,
+            "clarity_score_pct": clarity_pct,
+            "clarity_label": clarity_label,
+            "sample_rate_hz": TARGET_SAMPLE_RATE,
             "estimated_pitch_hz": metrics["estimated_pitch_hz"],
             "spectral_centroid_hz": metrics["spectral_centroid_hz"],
             "embedding_dim": int(embedding.shape[0]),
@@ -212,7 +274,10 @@ class VoiceVerificationService:
                 return {
                     "status": "no_baseline",
                     "verified": None,
+                    "voice_match_detected": None,
+                    "match_label": "No Baseline",
                     "similarity_score": None,
+                    "similarity_pct": None,
                     "should_alert": False,
                     "alert_type": None,
                     "alert_cleared": False,
@@ -220,6 +285,9 @@ class VoiceVerificationService:
                     "message": "No voice baseline recorded for this session.",
                 }
             baseline_emb = session_state["baseline_embedding"]
+            candidate_name = session_state.get("candidate_name") or participant_id
+            baseline_pitch_hz = session_state.get("baseline_pitch_hz")
+            baseline_centroid_hz = session_state.get("baseline_centroid_hz")
 
         try:
             wav_16k = decode_audio_payload(
@@ -231,7 +299,12 @@ class VoiceVerificationService:
             return {
                 "status": "inconclusive",
                 "verified": None,
+                "voice_match_detected": None,
+                "match_label": "Audio Unclear",
                 "similarity_score": None,
+                "similarity_pct": None,
+                "candidate_name": candidate_name,
+                "baseline_pitch_hz": baseline_pitch_hz,
                 "should_alert": False,
                 "alert_type": None,
                 "alert_cleared": False,
@@ -244,6 +317,9 @@ class VoiceVerificationService:
         snr_db = metrics["snr_db"]
         clip_ratio = metrics["clipping_ratio"]
         rms_lvl = metrics["rms_level"]
+        clarity_pct, _ = _compute_clarity_profile(
+            snr_db, active_sec, rms_lvl, clip_ratio, MIN_VERIFY_SPEECH_SECONDS
+        )
         now_ms = time.time() * 1000.0
 
         # 1. True silence / quiet room -> ignore calmly (never warn on silence)
@@ -251,9 +327,15 @@ class VoiceVerificationService:
             return {
                 "status": "silence",
                 "verified": None,
+                "voice_match_detected": None,
+                "match_label": "Listening",
                 "similarity_score": None,
+                "similarity_pct": None,
+                "candidate_name": candidate_name,
                 "active_speech_seconds": active_sec,
                 "snr_db": snr_db,
+                "clarity_score_pct": clarity_pct,
+                "baseline_pitch_hz": baseline_pitch_hz,
                 "should_alert": False,
                 "alert_type": None,
                 "alert_cleared": False,
@@ -278,9 +360,17 @@ class VoiceVerificationService:
             return {
                 "status": "inconclusive",
                 "verified": None,
+                "voice_match_detected": None,
+                "match_label": "Audio Unclear",
                 "similarity_score": None,
+                "similarity_pct": None,
+                "candidate_name": candidate_name,
                 "active_speech_seconds": active_sec,
                 "snr_db": snr_db,
+                "clarity_score_pct": clarity_pct,
+                "estimated_pitch_hz": metrics["estimated_pitch_hz"],
+                "baseline_pitch_hz": baseline_pitch_hz,
+                "spectral_centroid_hz": metrics["spectral_centroid_hz"],
                 "should_alert": should_alert,
                 "alert_type": "inconclusive" if should_alert else None,
                 "alert_cleared": False,
@@ -293,9 +383,15 @@ class VoiceVerificationService:
             return {
                 "status": "inconclusive",
                 "verified": None,
+                "voice_match_detected": None,
+                "match_label": "Audio Unclear",
                 "similarity_score": None,
+                "similarity_pct": None,
+                "candidate_name": candidate_name,
                 "active_speech_seconds": active_sec,
                 "snr_db": snr_db,
+                "clarity_score_pct": clarity_pct,
+                "baseline_pitch_hz": baseline_pitch_hz,
                 "should_alert": False,
                 "alert_type": None,
                 "alert_cleared": False,
@@ -305,6 +401,20 @@ class VoiceVerificationService:
 
         similarity = float(np.dot(seg_emb, baseline_emb))
         similarity = max(-1.0, min(1.0, similarity))
+        similarity_pct = int(round(max(0.0, min(100.0, similarity * 100.0))))
+
+        cur_pitch_hz = metrics["estimated_pitch_hz"]
+        cur_centroid_hz = metrics["spectral_centroid_hz"]
+        pitch_shift_ratio = 0.0
+        if baseline_pitch_hz and cur_pitch_hz and baseline_pitch_hz > 0:
+            pitch_shift_ratio = abs(cur_pitch_hz - baseline_pitch_hz) / float(baseline_pitch_hz)
+        centroid_shift_ratio = 0.0
+        if baseline_centroid_hz and cur_centroid_hz and baseline_centroid_hz > 0:
+            centroid_shift_ratio = abs(cur_centroid_hz - baseline_centroid_hz) / float(baseline_centroid_hz)
+        strong_vocal_shift = (
+            pitch_shift_ratio >= PITCH_SHIFT_MISMATCH_RATIO
+            or centroid_shift_ratio >= CENTROID_SHIFT_MISMATCH_RATIO
+        )
 
         with self._lock:
             st = self._sessions[(session_id, participant_id)]
@@ -318,25 +428,31 @@ class VoiceVerificationService:
             alert_type = None
             alert_message = None
 
-            if similarity >= SIMILARITY_MATCH_THRESHOLD:
+            if similarity >= SIMILARITY_MATCH_THRESHOLD and not (
+                pitch_shift_ratio >= 0.42 and centroid_shift_ratio >= 0.35
+            ):
                 if st["condition_active"]:
                     alert_cleared = True
                 st["mismatch_streak"] = 0
                 st["condition_active"] = False
                 verdict = "verified"
                 verified_bool: Optional[bool] = True
-                msg = "Speaker matches baseline."
-            elif similarity < SIMILARITY_MISMATCH_THRESHOLD:
+                voice_match_detected: Optional[bool] = True
+                match_label = "Voice Matched"
+                msg = f"Voice Match Confirmed ({similarity_pct}% similarity with {candidate_name}'s baseline)."
+            elif similarity < SIMILARITY_MISMATCH_THRESHOLD or strong_vocal_shift:
                 st["mismatch_streak"] += 1
                 verdict = "mismatch_candidate"
                 verified_bool = False
-                msg = "Speaker voice divergence observed."
-                if (
-                    st["mismatch_streak"] >= MISMATCH_REQUIRED_SEGMENTS
-                    and recent_tail_mean < SIMILARITY_MISMATCH_THRESHOLD
+                voice_match_detected = False
+                match_label = "Possible Other Voice"
+                msg = f"Speaker voice divergence observed ({similarity_pct}% similarity)."
+                if st["mismatch_streak"] >= MISMATCH_REQUIRED_SEGMENTS and (
+                    recent_tail_mean < SIMILARITY_MATCH_THRESHOLD or strong_vocal_shift
                 ):
                     st["condition_active"] = True
                     verdict = "mismatch"
+                    match_label = "Other Voice Detected"
                     msg = "Voice Alert: The detected speaker voice does not match the initial voice baseline."
                     mismatch_cooldown_ok = (
                         st["last_mismatch_alert_ms"] is None
@@ -352,15 +468,23 @@ class VoiceVerificationService:
                 st["mismatch_streak"] = max(0, st["mismatch_streak"] - 1)
                 verdict = "inconclusive"
                 verified_bool = None
+                voice_match_detected = None
+                match_label = "Uncertain Match"
                 msg = "Natural voice variation or borderline acoustic similarity."
 
         return {
             "status": verdict,
             "verified": verified_bool,
+            "voice_match_detected": voice_match_detected,
+            "match_label": match_label,
             "similarity_score": round(similarity, 4),
+            "similarity_pct": similarity_pct,
+            "candidate_name": candidate_name,
             "active_speech_seconds": active_sec,
             "snr_db": snr_db,
+            "clarity_score_pct": clarity_pct,
             "estimated_pitch_hz": metrics["estimated_pitch_hz"],
+            "baseline_pitch_hz": baseline_pitch_hz,
             "spectral_centroid_hz": metrics["spectral_centroid_hz"],
             "should_alert": should_alert,
             "alert_type": alert_type,

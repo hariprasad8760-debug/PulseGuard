@@ -163,7 +163,7 @@ def test_temporal_smooth_head_movement():
     assert res.status_code == 200
     data = res.json()
     assert data["temporal_status"] == "Consistent"
-    assert data["facial_behaviour"]["head_movement_state"] == "Natural Head Motion"
+    assert data["facial_behaviour"]["head_movement_state"] == "Not Analyzed"
     assert data["detected_inconsistencies"] == []
 
 

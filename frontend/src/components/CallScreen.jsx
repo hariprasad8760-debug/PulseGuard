@@ -33,7 +33,7 @@ import {
   ALL_ANALYSIS_KEYS
 } from '../services/api';
 import { getSocket } from '../services/socket';
-import { encodeFloat32PcmToBase64, mergeFloat32Chunks } from '../utils/audioPcm';
+import { computeAudioRms, encodeFloat32PcmToBase64, mergeFloat32Chunks } from '../utils/audioPcm';
 
 const LIP_LANDMARK_IDS = [61, 291, 13, 14, 82, 87, 312, 317, 0, 17, 33, 263];
 
@@ -150,7 +150,9 @@ import {
   Video,
   PhoneOff,
   Ban,
-  RotateCcw
+  RotateCcw,
+  AlertTriangle,
+  CheckCircle2
 } from 'lucide-react';
 
 export default function CallScreen({ roomData, initialStream = null, candidateId = null, onLeaveCall }) {
@@ -223,6 +225,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const rppgRetryAfterRef = useRef(0);
   const latestFaceBboxRef = useRef(null);
   const isFacePresentRef = useRef(false);
+  const noFaceMissStreakRef = useRef(0);
+  const isCameraBlackRef = useRef(false);
 
   // Deepfake CNN Detection state (EfficientNet-B4)
   const [deepfakeData, setDeepfakeData] = useState(null);
@@ -245,6 +249,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const [lipData, setLipData] = useState(null);
   const [lipStatus, setLipStatus] = useState('idle');
   const lipQueueRef = useRef([]);
+  const lipAudioQueueRef = useRef([]);
   const isLipAnalyzingRef = useRef(false);
   const lastLipRunRef = useRef(0);
   const lastUiFaceSyncRef = useRef(0);
@@ -304,10 +309,19 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   // Choose which screen will be full screen: null (default grid) | 'local' | peerId
   const [focusedPeerId, setFocusedPeerId] = useState(null);
 
-  // Independent Pre-Interview & Continuous Voice Verification Bottom Popup Alerts
-  // Kept strictly isolated from AI Security Bar, Model Status, and Overall Risk Dashboard.
+  // Independent Pre-Interview & Continuous Voice Verification Bottom Popup Alerts & Live Match State
+  // Visible across BOTH Host and Candidate screens whenever Voice Analysis is enabled.
   const [bottomVerificationAlerts, setBottomVerificationAlerts] = useState([]);
+  const [voiceStatusByPid, setVoiceStatusByPid] = useState({});
   const isVoiceVerifyingRef = useRef(false);
+  const faceAlertStateRef = useRef({
+    pid: null,
+    lastState: 'ok',
+    lastEmitMs: 0,
+    noFaceStreak: 0,
+    multiFaceStreak: 0,
+    normalStreak: 0
+  });
   
   const stageContainerRef = useRef(null);
 
@@ -378,7 +392,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     isMutedRef.current = Boolean(isMuted);
   }, [isMuted]);
 
-  // Independent Continuous Speaker Verification Monitor (runs ONLY for Candidate when voice is enabled)
+  // Independent Continuous Speaker Verification Monitor (runs for Candidate when voice is enabled)
   useEffect(() => {
     if (isHost || !enableVoiceAnalysis || !localStream || !roomCode) return undefined;
     const audioTracks = localStream.getAudioTracks();
@@ -388,97 +402,169 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     let source = null;
     let processor = null;
     let zeroGain = null;
-    let chunks = [];
+    let speechChunks = [];
+    let collectedSpeechSamples = 0;
+    let silenceChunkCount = 0;
+    let preRollChunk = null;
     let isCancelled = false;
+
+    const unlockAudioContext = () => {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+    };
 
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return undefined;
 
       audioCtx = new AudioCtx();
+      unlockAudioContext();
+      window.addEventListener('pointerdown', unlockAudioContext, { passive: true });
+      window.addEventListener('keydown', unlockAudioContext, { passive: true });
+
       source = audioCtx.createMediaStreamSource(localStream);
       processor = audioCtx.createScriptProcessor(4096, 1, 1);
       zeroGain = audioCtx.createGain();
       zeroGain.gain.value = 0;
 
       const sampleRateHz = audioCtx.sampleRate || 16000;
-      const targetSamples = Math.round(sampleRateHz * 2.5);
-      let collectedSamples = 0;
+      const targetActiveSamples = Math.round(sampleRateHz * 1.5);
+      const overlapSamples = Math.round(sampleRateHz * 0.7);
+      const minPauseFlushSamples = Math.round(sampleRateHz * 0.85);
+      const speechRmsThreshold = 0.008;
+
+      const submitVoiceChunks = (snapshotChunks) => {
+        if (!snapshotChunks || snapshotChunks.length === 0) return;
+        isVoiceVerifyingRef.current = true;
+        const merged = mergeFloat32Chunks(snapshotChunks);
+        const b64 = encodeFloat32PcmToBase64(merged);
+
+        verifyVoiceSegment({
+          session_id: roomCode,
+          participant_id: participantVerificationId,
+          sample_rate: sampleRateHz,
+          pcm_f32_base64: b64,
+          alert_cooldown_ms: 15000
+        })
+          .then((res) => {
+            if (isCancelled || !res.success || !res.data) return;
+            const d = res.data;
+            const sock = getSocket();
+
+            if (d.status === 'no_baseline') {
+              console.warn('[VoiceVerification] No baseline found on backend for', roomCode, participantVerificationId);
+              return;
+            }
+
+            if (!sock) return;
+            // Strictly alert ONLY when another/different voice is detected (no positive verify popups)
+            if (d.should_alert && d.alert_type === 'speaker_mismatch') {
+              sock.emit('verification-alert', {
+                roomCode,
+                participantId: participantVerificationId,
+                alertType: 'speaker_mismatch',
+                matchLabel: 'Other Voice Detected',
+                similarityPct: d.similarity_pct,
+                severity: 'warning',
+                message: `Other Voice Detected (${userName}) — voice does not match baseline.`,
+                participantName: userName,
+                timestampMs: Date.now()
+              });
+            } else if (d.alert_cleared) {
+              sock.emit('verification-alert', {
+                roomCode,
+                participantId: participantVerificationId,
+                alertType: 'speaker_mismatch',
+                clear: true,
+                participantName: userName,
+                timestampMs: Date.now()
+              });
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            isVoiceVerifyingRef.current = false;
+          });
+      };
 
       processor.onaudioprocess = (ev) => {
         if (isCancelled) return;
         const trackLive = audioTracks[0] && audioTracks[0].readyState === 'live' && audioTracks[0].enabled;
         if (!trackLive || isMutedRef.current) {
-          chunks = [];
-          collectedSamples = 0;
+          speechChunks = [];
+          collectedSpeechSamples = 0;
+          silenceChunkCount = 0;
+          preRollChunk = null;
           return;
         }
 
         const input = ev.inputBuffer.getChannelData(0);
         const copy = new Float32Array(input.length);
         copy.set(input);
-        chunks.push(copy);
-        collectedSamples += copy.length;
+        const rms = computeAudioRms(copy);
 
-        if (collectedSamples >= targetSamples && !isVoiceVerifyingRef.current) {
-          const snapshot = chunks;
-          chunks = [];
-          collectedSamples = 0;
-          isVoiceVerifyingRef.current = true;
+        if (rms >= speechRmsThreshold) {
+          if (speechChunks.length === 0 && preRollChunk) {
+            speechChunks.push(preRollChunk);
+            collectedSpeechSamples += preRollChunk.length;
+          }
+          speechChunks.push(copy);
+          collectedSpeechSamples += copy.length;
+          silenceChunkCount = 0;
+          preRollChunk = null;
 
-          const merged = mergeFloat32Chunks(snapshot);
-          const b64 = encodeFloat32PcmToBase64(merged);
-          verifyVoiceSegment({
-            session_id: roomCode,
-            participant_id: participantVerificationId,
-            sample_rate: sampleRateHz,
-            pcm_f32_base64: b64
-          })
-            .then((res) => {
-              if (isCancelled || !res.success || !res.data) return;
-              const sock = getSocket();
-              if (!sock) return;
-              if (res.data.should_alert && res.data.alert_message) {
-                sock.emit('verification-alert', {
-                  roomCode,
-                  alertType: res.data.alert_type || 'speaker_mismatch',
-                  severity: res.data.alert_type === 'inconclusive' ? 'info' : 'warning',
-                  message: res.data.alert_message,
-                  participantName: userName,
-                  timestampMs: Date.now()
-                });
-              } else if (res.data.alert_cleared) {
-                sock.emit('verification-alert', {
-                  roomCode,
-                  alertType: 'speaker_mismatch',
-                  clear: true,
-                  participantName: userName,
-                  timestampMs: Date.now()
-                });
-              }
-            })
-            .catch(() => {})
-            .finally(() => {
-              isVoiceVerifyingRef.current = false;
-            });
+          if (collectedSpeechSamples >= targetActiveSamples && !isVoiceVerifyingRef.current) {
+            const snapshot = speechChunks;
+            // Retain trailing ~0.8s overlap so rapid speech transitions detect within ~1s
+            const mergedAll = mergeFloat32Chunks(snapshot);
+            if (mergedAll.length > overlapSamples) {
+              const tail = mergedAll.slice(mergedAll.length - overlapSamples);
+              speechChunks = [tail];
+              collectedSpeechSamples = tail.length;
+            } else {
+              speechChunks = [];
+              collectedSpeechSamples = 0;
+            }
+            submitVoiceChunks(snapshot);
+          }
+        } else {
+          preRollChunk = copy;
+          silenceChunkCount += 1;
+          if (
+            silenceChunkCount >= 3 &&
+            collectedSpeechSamples >= minPauseFlushSamples &&
+            !isVoiceVerifyingRef.current
+          ) {
+            const snapshot = speechChunks;
+            speechChunks = [];
+            collectedSpeechSamples = 0;
+            silenceChunkCount = 0;
+            submitVoiceChunks(snapshot);
+          } else if (silenceChunkCount >= 12) {
+            speechChunks = [];
+            collectedSpeechSamples = 0;
+          }
         }
       };
 
       source.connect(processor);
       processor.connect(zeroGain);
       zeroGain.connect(audioCtx.destination);
-    } catch {
-      // Non-fatal fallback
-    }
 
-    return () => {
-      isCancelled = true;
-      isVoiceVerifyingRef.current = false;
-      try { if (processor) processor.disconnect(); } catch {}
-      try { if (source) source.disconnect(); } catch {}
-      try { if (zeroGain) zeroGain.disconnect(); } catch {}
-      try { if (audioCtx && audioCtx.state !== 'closed') audioCtx.close(); } catch {}
-    };
+      return () => {
+        isCancelled = true;
+        isVoiceVerifyingRef.current = false;
+        window.removeEventListener('pointerdown', unlockAudioContext);
+        window.removeEventListener('keydown', unlockAudioContext);
+        try { if (processor) processor.disconnect(); } catch {}
+        try { if (source) source.disconnect(); } catch {}
+        try { if (zeroGain) zeroGain.disconnect(); } catch {}
+        try { if (audioCtx && audioCtx.state !== 'closed') audioCtx.close(); } catch {}
+      };
+    } catch {
+      return undefined;
+    }
   }, [enableVoiceAnalysis, isHost, localStream, participantVerificationId, roomCode, userName]);
 
   // Load room participants & permissions (Host ONLY)
@@ -995,9 +1081,55 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       }
     };
 
+    socket.on('screen-analysis-selected', handleScreenSelected);
+    socket.on('screen-analysis-status-updated', handleScreenStatusUpdated);
+    socket.on('room-screen-snapshot', handleScreenSnapshot);
+    socket.on('security-permission-updated', handleSecurityPermissionUpdated);
+    socket.emit('request-screen-state', { roomCode });
+
+    return () => {
+      socket.off('risk-assessment-updated', handlePeerRiskUpdate);
+      socket.off('room-risk-snapshot', handleRoomSnapshot);
+      socket.off('security-telemetry-updated', applyTelemetrySnapshot);
+      socket.off('room-telemetry-snapshot', applyTelemetrySnapshot);
+      socket.off('active-analysis-target-updated', handleActiveTargetUpdated);
+      socket.off('user-left', handlePeerLeft);
+      socket.off('screen-analysis-selected', handleScreenSelected);
+      socket.off('screen-analysis-status-updated', handleScreenStatusUpdated);
+      socket.off('room-screen-snapshot', handleScreenSnapshot);
+      socket.off('security-permission-updated', handleSecurityPermissionUpdated);
+    };
+  }, [hasAnyDashboardAI, hasSecurityAccess, isHost, roomCode]);
+
+  // Synchronized Live Voice & Face Detection Alerts Listener (Visible to BOTH Host & Candidate)
+  useEffect(() => {
+    if (isNormalMode || (!enableVoiceAnalysis && !enableFaceLiveness) || !roomCode) return undefined;
+    const socket = getSocket();
+    if (!socket) return undefined;
+
+    const handleVoiceStatusUpdate = (payload) => {
+      if (!payload) return;
+      const key = payload.participantId || payload.senderId || payload.participantName || 'candidate';
+      setVoiceStatusByPid((prev) => ({
+        ...prev,
+        [key]: payload
+      }));
+    };
+
+    const handleRoomVoiceSnapshot = ({ voiceStatuses }) => {
+      if (!Array.isArray(voiceStatuses)) return;
+      const next = {};
+      voiceStatuses.forEach((v) => {
+        if (!v) return;
+        const key = v.participantId || v.senderId || v.participantName || 'candidate';
+        next[key] = v;
+      });
+      setVoiceStatusByPid(next);
+    };
+
     const handleVerificationAlert = (payload) => {
       if (!payload || !payload.alertType) return;
-      const alertKey = `${payload.senderId || 'local'}:${payload.alertType}`;
+      const alertKey = `${payload.participantId || payload.senderId || 'local'}:${payload.alertType}`;
       if (payload.clear) {
         setBottomVerificationAlerts((prev) =>
           prev.filter((item) => item.alertKey !== alertKey)
@@ -1014,38 +1146,31 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
             id: alertId,
             alertKey,
             alertType: payload.alertType,
+            matchLabel: payload.matchLabel || null,
+            similarityPct: payload.similarityPct ?? null,
+            participantName: payload.participantName || 'Candidate',
             severity: payload.severity || 'warning',
             message: payload.message,
             timestampMs: payload.timestampMs || Date.now()
           }
-        ].slice(-2);
+        ].slice(-3);
       });
       setTimeout(() => {
         setBottomVerificationAlerts((prev) => prev.filter((item) => item.id !== alertId));
-      }, 8000);
+      }, 7000);
     };
 
-    socket.on('screen-analysis-selected', handleScreenSelected);
-    socket.on('screen-analysis-status-updated', handleScreenStatusUpdated);
-    socket.on('room-screen-snapshot', handleScreenSnapshot);
+    socket.on('voice-status-update', handleVoiceStatusUpdate);
+    socket.on('room-voice-snapshot', handleRoomVoiceSnapshot);
     socket.on('verification-alert', handleVerificationAlert);
-    socket.on('security-permission-updated', handleSecurityPermissionUpdated);
-    socket.emit('request-screen-state', { roomCode });
+    socket.emit('request-voice-state', { roomCode });
 
     return () => {
-      socket.off('risk-assessment-updated', handlePeerRiskUpdate);
-      socket.off('room-risk-snapshot', handleRoomSnapshot);
-      socket.off('security-telemetry-updated', applyTelemetrySnapshot);
-      socket.off('room-telemetry-snapshot', applyTelemetrySnapshot);
-      socket.off('active-analysis-target-updated', handleActiveTargetUpdated);
-      socket.off('user-left', handlePeerLeft);
-      socket.off('screen-analysis-selected', handleScreenSelected);
-      socket.off('screen-analysis-status-updated', handleScreenStatusUpdated);
-      socket.off('room-screen-snapshot', handleScreenSnapshot);
+      socket.off('voice-status-update', handleVoiceStatusUpdate);
+      socket.off('room-voice-snapshot', handleRoomVoiceSnapshot);
       socket.off('verification-alert', handleVerificationAlert);
-      socket.off('security-permission-updated', handleSecurityPermissionUpdated);
     };
-  }, [hasAnyDashboardAI, hasSecurityAccess, isHost, roomCode]);
+  }, [enableFaceLiveness, enableVoiceAnalysis, isNormalMode, roomCode]);
 
   // Keep participant access & block list synced whenever moderation/joins happen
   useEffect(() => {
@@ -1065,12 +1190,25 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     };
   }, [canManageParticipants, loadRoomParticipantPermissions, roomCode]);
 
-  // Build list of eligible candidates (joined, active, non-blocked, AND granted AI security permission)
+  // Build list of active, non-blocked screens available for Host screen selection (including Host Self-Analysis)
   const eligibleCandidates = React.useMemo(() => {
     if (!isHost) return remoteEligibleCandidates;
-    return roomParticipants
-      .filter((p) => !p.is_host && p.is_active && !p.is_blocked && p.can_view_security)
+    const list = roomParticipants
+      .filter((p) => p.is_active && !p.is_blocked)
       .map((p) => {
+        if (p.is_host) {
+          const hasLiveVideo = Boolean(
+            localStream &&
+              localStream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
+          );
+          return {
+            ...p,
+            peerId: 'local',
+            isSelf: true,
+            hasLiveVideo,
+            stream: localStream || null
+          };
+        }
         const matchedPeer = findMatchingPeer(p);
         const hasLiveVideo = Boolean(
           matchedPeer?.stream &&
@@ -1079,11 +1217,15 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         return {
           ...p,
           peerId: matchedPeer?.peerId || null,
+          isSelf: false,
           hasLiveVideo,
           stream: matchedPeer?.stream || null
         };
       });
-  }, [findMatchingPeer, isHost, remoteEligibleCandidates, roomParticipants]);
+    // Sort so Host (Self) appears first, followed by candidates
+    list.sort((a, b) => (a.is_host === b.is_host ? 0 : a.is_host ? -1 : 1));
+    return list;
+  }, [findMatchingPeer, isCameraOff, isHost, localStream, remoteEligibleCandidates, roomParticipants]);
 
   const activeCandidateTarget = React.useMemo(() => {
     if (!isHost) return remoteSelectedCandidate;
@@ -1094,10 +1236,13 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
   const clearActiveAnalysisState = React.useCallback(() => {
     rppgBufferRef.current = [];
     lipQueueRef.current = [];
+    lipAudioQueueRef.current = [];
     temporalObsQueueRef.current = [];
     latestFaceDataRef.current = null;
     latestFaceBboxRef.current = null;
     isFacePresentRef.current = false;
+    noFaceMissStreakRef.current = 0;
+    isCameraBlackRef.current = false;
     latestRppgRef.current = null;
     latestDeepfakeRef.current = null;
     latestLipRef.current = null;
@@ -1227,6 +1372,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
             display_name: activeCandidateTarget.display_name,
             email: activeCandidateTarget.email || null,
             user_id: activeCandidateTarget.user_id,
+            is_host: Boolean(activeCandidateTarget.is_host),
+            isSelf: Boolean(activeCandidateTarget.isSelf),
             hasLiveVideo: Boolean(activeCandidateTarget.hasLiveVideo)
           }
         : null;
@@ -1235,6 +1382,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         display_name: c.display_name,
         email: c.email || null,
         user_id: c.user_id,
+        is_host: Boolean(c.is_host),
+        isSelf: Boolean(c.isSelf),
         hasLiveVideo: Boolean(c.hasLiveVideo)
       }));
       sock.emit('security-telemetry-update', {
@@ -1512,6 +1661,51 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
 
     const isStale = () => runToken !== analysisRunTokenRef.current;
 
+    // Lightweight Web Audio RMS sampler for real Audio-vs-Lip Synchronization
+    let lipAudioCtx = null;
+    let lipAudioSource = null;
+    let lipAnalyser = null;
+    let lipAudioIntervalId = null;
+    const remoteAudioTracks = activeStream.getAudioTracks ? activeStream.getAudioTracks() : [];
+    const hasRemoteAudioTrack = remoteAudioTracks.some((t) => t.readyState === 'live');
+    if (enableLip && hasRemoteAudioTrack) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          lipAudioCtx = new AudioCtx();
+          if (lipAudioCtx.state === 'suspended') {
+            lipAudioCtx.resume().catch(() => {});
+          }
+          lipAudioSource = lipAudioCtx.createMediaStreamSource(activeStream);
+          lipAnalyser = lipAudioCtx.createAnalyser();
+          lipAnalyser.fftSize = 512;
+          lipAudioSource.connect(lipAnalyser);
+          const timeBuf = new Float32Array(lipAnalyser.fftSize);
+          lipAudioIntervalId = setInterval(() => {
+            if (isStale() || !lipAnalyser) return;
+            const live = remoteAudioTracks.some((t) => t.readyState === 'live' && t.enabled);
+            if (!live) return;
+            lipAnalyser.getFloatTimeDomainData(timeBuf);
+            let sumSq = 0;
+            for (let i = 0; i < timeBuf.length; i += 1) {
+              sumSq += timeBuf[i] * timeBuf[i];
+            }
+            const rms = Math.sqrt(sumSq / timeBuf.length);
+            lipAudioQueueRef.current.push({
+              timestamp_ms: Date.now(),
+              rms_level: Math.min(1, rms * 2.5),
+              speech_active: rms >= 0.015
+            });
+            if (lipAudioQueueRef.current.length > 80) {
+              lipAudioQueueRef.current.splice(0, lipAudioQueueRef.current.length - 80);
+            }
+          }, 100);
+        }
+      } catch {
+        // Non-fatal fallback if browser blocks Web Audio analyser
+      }
+    }
+
     const faceIntervalId = setInterval(async () => {
       if (isStale() || isAnalyzingRef.current) return;
       const canvas = hiddenCanvasRef.current;
@@ -1524,10 +1718,37 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        canvas.width = 320;
-        canvas.height = 240;
-        ctx.drawImage(vid, 0, 0, 320, 240);
-        const frameBase64 = canvas.toDataURL('image/jpeg', 0.7);
+        // Preserve native video aspect ratio (never squish 16:9 webcam into 4:3)
+        const vw = vid.videoWidth;
+        const vh = vid.videoHeight;
+        const targetW = Math.min(640, vw);
+        const targetH = Math.max(180, Math.round(targetW * (vh / vw)));
+        canvas.width = targetW;
+        canvas.height = targetH;
+        ctx.drawImage(vid, 0, 0, targetW, targetH);
+
+        // Fast pixel check for remote camera-off (solid black stream)
+        const lumaStats = sampleRegionLuminance(ctx, targetW, targetH, null);
+        const isBlackFrame = lumaStats.frameLuma !== null && lumaStats.frameLuma < 4;
+        isCameraBlackRef.current = isBlackFrame;
+        if (isBlackFrame) {
+          isFacePresentRef.current = false;
+          noFaceMissStreakRef.current = 3;
+          latestFaceBboxRef.current = null;
+          if (rppgBufferRef.current.length > 0 || latestRppgRef.current !== null) {
+            rppgBufferRef.current = [];
+            latestRppgRef.current = null;
+            lastRppgRunRef.current = 0;
+            setRppgData(null);
+            setRppgStatus('idle');
+          }
+          setFaceData({ status: 'success', face_detected: false, face_count: 0, faces: [] });
+          setLastAnalyzedAt(Date.now());
+          setAnalysisState('inconclusive');
+          return;
+        }
+
+        const frameBase64 = canvas.toDataURL('image/jpeg', 0.85);
         const captureTs = Date.now();
 
         isAnalyzingRef.current = true;
@@ -1544,15 +1765,124 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
           const compactFace = compactFaceSnapshot(response.data);
 
           if (hasFace && primaryBbox) {
+            noFaceMissStreakRef.current = 0;
             latestFaceBboxRef.current = primaryBbox;
           } else {
-            latestFaceBboxRef.current = null;
+            noFaceMissStreakRef.current += 1;
+            // Tolerate brief 1-2 frame blur/blink misses while face is visible; clear cleanly after 3 misses
+            if (noFaceMissStreakRef.current >= 3) {
+              latestFaceBboxRef.current = null;
+              if (rppgBufferRef.current.length > 0 || latestRppgRef.current !== null) {
+                rppgBufferRef.current = [];
+                latestRppgRef.current = null;
+                lastRppgRunRef.current = 0;
+                setRppgData(null);
+                setRppgStatus('idle');
+              }
+            }
           }
 
           setFaceData(compactFace);
           setLastAnalyzedAt(captureTs);
           setAnalysisState(hasFace ? 'available' : 'inconclusive');
           lastUiFaceSyncRef.current = captureTs;
+
+          // Synchronized Face Detection Popups for BOTH Host & Candidate (no face / multiple faces ONLY)
+          if (enableFaceLiveness) {
+            const faceCount = hasFace ? Math.max(1, Number(response.data.face_count) || 0) : 0;
+            const targetLabel = activeCandidateTarget?.name || 'Candidate';
+            const st = faceAlertStateRef.current;
+            if (st.pid !== activePid) {
+              st.pid = activePid;
+              st.lastState = 'ok';
+              st.lastEmitMs = 0;
+              st.noFaceStreak = 0;
+              st.multiFaceStreak = 0;
+              st.normalStreak = 0;
+            }
+            const sock = getSocket();
+            const cooldownMs = 15000;
+
+            if (faceCount === 0) {
+              st.noFaceStreak += 1;
+              st.multiFaceStreak = 0;
+              st.normalStreak = 0;
+              if (
+                sock &&
+                st.noFaceStreak >= 2 &&
+                (st.lastState !== 'no_face' || captureTs - st.lastEmitMs >= cooldownMs)
+              ) {
+                if (st.lastState === 'multiple_faces') {
+                  sock.emit('verification-alert', {
+                    roomCode,
+                    participantId: activePid,
+                    alertType: 'multiple_faces',
+                    clear: true,
+                    participantName: targetLabel,
+                    timestampMs: captureTs
+                  });
+                }
+                st.lastState = 'no_face';
+                st.lastEmitMs = captureTs;
+                sock.emit('verification-alert', {
+                  roomCode,
+                  participantId: activePid,
+                  alertType: 'no_face',
+                  severity: 'warning',
+                  message: `No Face Detected (${targetLabel}) — no human face visible in camera.`,
+                  participantName: targetLabel,
+                  timestampMs: captureTs
+                });
+              }
+            } else if (faceCount > 1) {
+              st.multiFaceStreak += 1;
+              st.noFaceStreak = 0;
+              st.normalStreak = 0;
+              if (
+                sock &&
+                st.multiFaceStreak >= 2 &&
+                (st.lastState !== 'multiple_faces' || captureTs - st.lastEmitMs >= cooldownMs)
+              ) {
+                if (st.lastState === 'no_face') {
+                  sock.emit('verification-alert', {
+                    roomCode,
+                    participantId: activePid,
+                    alertType: 'no_face',
+                    clear: true,
+                    participantName: targetLabel,
+                    timestampMs: captureTs
+                  });
+                }
+                st.lastState = 'multiple_faces';
+                st.lastEmitMs = captureTs;
+                sock.emit('verification-alert', {
+                  roomCode,
+                  participantId: activePid,
+                  alertType: 'multiple_faces',
+                  severity: 'warning',
+                  message: `Multiple Faces Detected (${targetLabel}) — ${faceCount} faces visible in camera.`,
+                  participantName: targetLabel,
+                  timestampMs: captureTs
+                });
+              }
+            } else {
+              st.normalStreak += 1;
+              st.noFaceStreak = 0;
+              st.multiFaceStreak = 0;
+              if (sock && st.normalStreak >= 2 && st.lastState !== 'ok') {
+                const clearType = st.lastState;
+                st.lastState = 'ok';
+                sock.emit('verification-alert', {
+                  roomCode,
+                  participantId: activePid,
+                  alertType: clearType,
+                  clear: true,
+                  participantName: targetLabel,
+                  timestampMs: captureTs
+                });
+              }
+            }
+          }
 
           // Deepfake CNN (EfficientNet-B4) for ONLY this selected candidate
           if (hasFace && primaryBbox) {
@@ -1610,6 +1940,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
 
             if (!isLipAnalyzingRef.current && captureTs - lastLipRunRef.current >= 1800) {
               const lipBatch = q.splice(0, q.length);
+              const aq = lipAudioQueueRef.current;
+              const audioBatch = aq.splice(0, aq.length);
               if (lipBatch.length > 0) {
                 isLipAnalyzingRef.current = true;
                 lastLipRunRef.current = captureTs;
@@ -1618,8 +1950,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
                   participant_id: activePid,
                   append_to_session: true,
                   frames: lipBatch,
-                  audio_samples: [],
-                  audio_available: false,
+                  audio_samples: audioBatch,
+                  audio_available: hasRemoteAudioTrack && audioBatch.length > 0,
                   audio_muted: false
                 })
                   .then((lipRes) => {
@@ -1644,7 +1976,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
 
           // Temporal & Behavioural Analysis for ONLY this selected candidate
           if (enableTemporal) {
-            const lumaStats = sampleRegionLuminance(ctx, 320, 240, primaryBbox);
+            const lumaStats = sampleRegionLuminance(ctx, targetW, targetH, primaryBbox);
             const tq = temporalObsQueueRef.current;
             const lastTs = tq.length ? tq[tq.length - 1].timestamp_ms : 0;
             if (captureTs - lastTs >= 600) {
@@ -1709,18 +2041,12 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
               session_id: roomCode,
               participant_id: activePid,
               participant_name: activeName,
-              role: 'candidate',
+              role: activeCandidateTarget?.is_host ? 'host' : 'candidate',
               timestamp_ms: captureTs,
               face_detection: curFace,
               facial_landmarks: curPrimary ? { landmark_count: curPrimary.landmark_count || 0 } : null,
               rppg: enableFaceLiveness ? latestRppgRef.current : null,
               deepfake_cnn: enableDeepfake ? latestDeepfakeRef.current : null,
-              head_rotation: enableTemporal
-                ? {
-                    head_movement_state: curTemp?.facial_behaviour?.head_movement_state || null,
-                    extreme_head_turn_frames: 0
-                  }
-                : null,
               lip_audio_sync: enableLip ? latestLipRef.current : null,
               temporal_analysis: curTemp
             })
@@ -1763,7 +2089,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
       } finally {
         if (!isStale()) isAnalyzingRef.current = false;
       }
-    }, 550);
+    }, 450);
 
     // 2. Single-target rPPG pulse collector for ONLY this selected candidate
     const rppgIntervalId = enableFaceLiveness
@@ -1772,7 +2098,18 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
           const rppgCanvas = rppgCanvasRef.current;
           const bbox = latestFaceBboxRef.current;
           const vid = remoteTargetVideoRef.current;
-          if (!rppgCanvas || !bbox || !vid || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
+          const videoTracks = activeStream?.getVideoTracks ? activeStream.getVideoTracks() : [];
+          const hasLiveVideoTrack = videoTracks.length === 0 || videoTracks.some((t) => t.readyState === 'live' && t.enabled);
+          if (isCameraBlackRef.current || !hasLiveVideoTrack || !rppgCanvas || !bbox || !vid || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) {
+            if (isCameraBlackRef.current || !hasLiveVideoTrack || noFaceMissStreakRef.current >= 3) {
+              if (rppgBufferRef.current.length > 0 || latestRppgRef.current !== null) {
+                rppgBufferRef.current = [];
+                latestRppgRef.current = null;
+                lastRppgRunRef.current = 0;
+                setRppgData(null);
+                setRppgStatus('idle');
+              }
+            }
             return;
           }
           const rppgCtx = rppgCanvas.getContext('2d');
@@ -1801,8 +2138,8 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
           if (
             isRppgAnalyzingRef.current ||
             Date.now() < rppgRetryAfterRef.current ||
-            buf.length < 18 ||
-            Date.now() - lastRppgRunRef.current < 3200
+            buf.length < 16 ||
+            Date.now() - lastRppgRunRef.current < 6000
           ) {
             return;
           }
@@ -1814,7 +2151,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
 
           analyzeRPPGSequence(snapshot, 6.5, roomCode, activePid)
             .then((rppgRes) => {
-              if (isStale()) return;
+              if (isStale() || isCameraBlackRef.current || noFaceMissStreakRef.current >= 3) return;
               if (rppgRes.success && rppgRes.data) {
                 rppgRetryAfterRef.current = 0;
                 const statusVal =
@@ -1849,6 +2186,9 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     return () => {
       clearInterval(faceIntervalId);
       if (rppgIntervalId) clearInterval(rppgIntervalId);
+      if (lipAudioIntervalId) clearInterval(lipAudioIntervalId);
+      try { if (lipAudioSource) lipAudioSource.disconnect(); } catch {}
+      try { if (lipAudioCtx && lipAudioCtx.state !== 'closed') lipAudioCtx.close(); } catch {}
       isAnalyzingRef.current = false;
       isRppgAnalyzingRef.current = false;
       isDeepfakeAnalyzingRef.current = false;
@@ -1870,14 +2210,10 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
     selectedAnalysisPid
   ]);
 
-  // Clear temporary voice baseline strictly when CallScreen unmounts (call ends)
-  useEffect(() => {
-    return () => {
-      if (!isHost && roomCode) {
-        resetVoiceBaseline(roomCode, participantVerificationId);
-      }
-    };
-  }, [isHost, participantVerificationId, roomCode]);
+  // NOTE: Do NOT call resetVoiceBaseline inside a mount/unmount useEffect cleanup.
+  // React 18 StrictMode runs cleanup on initial mount in development, which wiped
+  // the candidate's pre-interview voice baseline before the call even started.
+  // Session voice baselines are already cleared by the signaling server on leave/disconnect.
 
   const maxCapacity = maxParticipants || 5;
 
@@ -2446,17 +2782,22 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         </div>
       </div>
 
-      {/* Synchronized Bottom Temporary Popups for Voice Verification (when Voice selected) */}
-      {!isNormalMode && enableVoiceAnalysis && bottomVerificationAlerts.length > 0 && (
+      {/* Synchronized Bottom Temporary Popups for Face & Voice Alerts ONLY (Visible to BOTH Host & Candidate, auto-hides) */}
+      {!isNormalMode && (enableVoiceAnalysis || enableFaceLiveness) && bottomVerificationAlerts.length > 0 && (
         <div
+          data-testid="voice-verification-alerts"
           className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 w-full max-w-md px-4 space-y-2 pointer-events-none"
           aria-live="polite"
         >
           {bottomVerificationAlerts.map((alert) => {
             const isInfo = alert.alertType === 'inconclusive';
+            const isNoFace = alert.alertType === 'no_face';
+            const isMultiFace = alert.alertType === 'multiple_faces';
             const boxStyle = isInfo
               ? 'bg-slate-900/95 border-sky-400/60 text-sky-100'
-              : 'bg-amber-950/95 border-amber-400/70 text-amber-100';
+              : isNoFace
+              ? 'bg-amber-950/95 border-amber-400/80 text-amber-50'
+              : 'bg-rose-950/95 border-rose-400/80 text-rose-50';
             return (
               <div
                 key={alert.id}
@@ -2464,7 +2805,15 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
                 className={`pointer-events-auto rounded-2xl border px-4 py-2.5 shadow-2xl backdrop-blur-md flex items-center justify-between space-x-3 text-xs font-semibold ${boxStyle}`}
               >
                 <div className="flex items-center space-x-2.5">
-                  <Mic className={`w-4 h-4 shrink-0 ${isInfo ? 'text-sky-300' : 'text-amber-300'}`} />
+                  {isInfo ? (
+                    <Mic className="w-4 h-4 shrink-0 text-sky-300" />
+                  ) : isMultiFace ? (
+                    <Users className="w-4 h-4 shrink-0 text-rose-300" />
+                  ) : isNoFace ? (
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-rose-300" />
+                  )}
                   <span className="leading-snug">{alert.message}</span>
                 </div>
                 <button
@@ -2481,13 +2830,13 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         </div>
       )}
 
-      {/* Hidden elements for background camera, remote target stream & single-selected screen capture */}
+      {/* Offscreen 1x1 elements (opacity 0, NOT display:none so Chromium never throttles frame decoding) */}
       <video
         ref={hiddenVideoRef}
         autoPlay
         playsInline
         muted
-        style={{ display: 'none' }}
+        style={{ position: 'fixed', left: '-9999px', top: 0, width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
         aria-hidden="true"
       />
       <video
@@ -2495,7 +2844,7 @@ export default function CallScreen({ roomData, initialStream = null, candidateId
         autoPlay
         playsInline
         muted
-        style={{ display: 'none' }}
+        style={{ position: 'fixed', left: '-9999px', top: 0, width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
         aria-hidden="true"
       />
       <canvas

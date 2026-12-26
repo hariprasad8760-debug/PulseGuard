@@ -59,8 +59,9 @@ def test_risk_all_normal_returns_low_risk():
     assert 0 <= d["risk_score_pct"] <= 32
     assert d["assessment_status"] == "ready"
     assert d["event_count"] == 0
-    assert len(d["module_status"]) == 7
-    assert len(d["analysis_summary"]["normal_observations"]) >= 5
+    assert len(d["module_status"]) == 6
+    assert "head_rotation" not in d["module_status"]
+    assert len(d["analysis_summary"]["normal_observations"]) >= 4
 
 
 def test_risk_insufficient_and_missing_modules_never_penalized():
@@ -149,14 +150,14 @@ def test_risk_deduplication_and_behavioural_events():
     # Lip-audio mismatch + extended head rotation (still only 1 strong manipulation/sync category, so MEDIUM RISK)
     assert res["risk_level"] == "MEDIUM RISK"
     cats = [e["category"] for e in res["detected_events"]]
-    assert "extended_head_rotation" in cats
+    assert "extended_head_rotation" not in cats
     assert "lip_audio_mismatch" in cats
     assert "temporal_photometric_warp" not in cats  # deduplicated cleanly!
 
     # Check GET /api/risk/latest/{session_id} and POST /api/risk/reset
     latest = client.get(f"/api/risk/latest/{sid}").json()
     assert latest["risk_level"] == "MEDIUM RISK"
-    assert len(latest["event_history"]) >= 2
+    assert len(latest["event_history"]) >= 1
 
     reset = client.post("/api/risk/reset", json={"session_id": sid}).json()
     assert reset["status"] == "ok"

@@ -461,7 +461,7 @@ io.on('connection', (socket) => {
   // Validate room code before candidate starts pre-interview voice verification (without prematurely joining WebRTC)
   socket.on('validate-room', async (payload, callback) => {
     try {
-      const { roomCode, token: payloadToken, clientSessionId, forceParticipant } = payload || {};
+      const { roomCode, userName, token: payloadToken, clientSessionId, forceParticipant } = payload || {};
       const authRes = await verifyAuthToken(payloadToken || socket.handshake?.auth?.token);
       if (!authRes.ok) {
         if (typeof callback === 'function') {
@@ -479,6 +479,7 @@ io.on('connection', (socket) => {
       const qParams = new URLSearchParams();
       if (forceParticipant !== false) qParams.set('force_participant', 'true');
       if (clientSessionId) qParams.set('client_session_id', String(clientSessionId).trim());
+      if (userName) qParams.set('user_name', String(userName).trim());
       const qStr = qParams.toString() ? `?${qParams.toString()}` : '';
       const dbCheck = await callBackendRoomApi(
         `/api/rooms/validate/${encodeURIComponent(formattedCode)}${qStr}`,
@@ -649,6 +650,7 @@ io.on('connection', (socket) => {
           hostId: isHostMember ? socket.id : null,
           participants: new Map(),
           riskStates: new Map(),
+          voiceStatuses: new Map(),
           latestTelemetry: null,
           activeAnalysisTargetId: null,
           screenShares: new Map(),
@@ -961,21 +963,6 @@ io.on('connection', (socket) => {
       }
     }
 
-    if (!verifiedGranted && verifiedPid && room.activeAnalysisTargetId === verifiedPid) {
-      room.activeAnalysisTargetId = null;
-      room.latestTelemetry = null;
-      if (room.riskStates) room.riskStates.delete(verifiedPid);
-      for (const p of room.participants.values()) {
-        if (p.isHost || p.canViewSecurity) {
-          io.to(p.socketId).emit('active-analysis-target-updated', {
-            roomCode: code,
-            activeParticipantId: null,
-            reason: 'permission_revoked'
-          });
-        }
-      }
-    }
-
     for (const p of room.participants.values()) {
       if (p.isHost) {
         io.to(p.socketId).emit('participants-roster-updated', { roomCode: code, timestampMs: Date.now() });
@@ -1131,7 +1118,7 @@ io.on('connection', (socket) => {
       const dbList = await callBackendRoomApi(`/api/rooms/${encodeURIComponent(code)}/participants`, socket.data.authToken, 'GET', null);
       if (!dbList.ok) return;
       const matchRow = (dbList.data?.participants || []).find((p) => p.participant_id === cleanedPid);
-      if (!matchRow || matchRow.is_host || !matchRow.is_active || matchRow.is_blocked || !matchRow.can_view_security) {
+      if (!matchRow || !matchRow.is_active || matchRow.is_blocked) {
         return;
       }
     }
@@ -1327,27 +1314,64 @@ io.on('connection', (socket) => {
     });
   });
 
-  // Synchronized Pre/In-Call Voice Verification Bottom Popup Alerts (Relevant Candidate <-> Host ONLY)
-  socket.on('verification-alert', ({ roomCode, alertType, severity, message, clear, participantName, directionKey, timestampMs }) => {
+  // Synchronized Pre/In-Call Voice Verification Alerts & Live Voice Match Status (Host & ALL Candidates)
+  socket.on('verification-alert', ({ roomCode, alertType, severity, message, clear, participantName, participantId, matchLabel, similarityPct, directionKey, timestampMs }) => {
     const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
     if (!code || !rooms.has(code) || !alertType) return;
-    const room = rooms.get(code);
     const alertPayload = {
       roomCode: code,
       senderId: socket.id,
+      participantId: participantId || socket.data.participantId || null,
       participantName: participantName || socket.data.userName || 'Candidate',
       alertType,
+      matchLabel: matchLabel || null,
+      similarityPct: typeof similarityPct === 'number' ? similarityPct : null,
       directionKey: directionKey || null,
       severity: severity || 'warning',
       message: message || '',
       clear: Boolean(clear),
       timestampMs: timestampMs || Date.now()
     };
-    for (const p of room.participants.values()) {
-      if (p.socketId === socket.id || p.isHost || p.canViewSecurity) {
-        io.to(p.socketId).emit('verification-alert', alertPayload);
-      }
-    }
+    io.to(code).emit('verification-alert', alertPayload);
+  });
+
+  socket.on('voice-status-update', (payload) => {
+    const code = (payload?.roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code)) return;
+    const room = rooms.get(code);
+    if (!room.voiceStatuses) room.voiceStatuses = new Map();
+    const resolvedPid = payload?.participantId || socket.data.participantId || socket.id;
+    const voicePayload = {
+      roomCode: code,
+      senderId: socket.id,
+      participantId: resolvedPid,
+      participantName: payload?.participantName || socket.data.userName || 'Candidate',
+      status: payload?.status || 'listening',
+      matchLabel: payload?.matchLabel || 'Listening',
+      verified: typeof payload?.verified === 'boolean' ? payload.verified : null,
+      voiceMatchDetected: typeof payload?.voiceMatchDetected === 'boolean' ? payload.voiceMatchDetected : null,
+      similarityScore: typeof payload?.similarityScore === 'number' ? payload.similarityScore : null,
+      similarityPct: typeof payload?.similarityPct === 'number' ? payload.similarityPct : null,
+      snrDb: typeof payload?.snrDb === 'number' ? payload.snrDb : null,
+      clarityScorePct: typeof payload?.clarityScorePct === 'number' ? payload.clarityScorePct : null,
+      estimatedPitchHz: typeof payload?.estimatedPitchHz === 'number' ? payload.estimatedPitchHz : null,
+      baselinePitchHz: typeof payload?.baselinePitchHz === 'number' ? payload.baselinePitchHz : null,
+      activeSpeechSeconds: typeof payload?.activeSpeechSeconds === 'number' ? payload.activeSpeechSeconds : null,
+      message: payload?.message || '',
+      timestampMs: payload?.timestampMs || Date.now()
+    };
+    room.voiceStatuses.set(resolvedPid, voicePayload);
+    io.to(code).emit('voice-status-update', voicePayload);
+  });
+
+  socket.on('request-voice-state', ({ roomCode }) => {
+    const code = (roomCode || socket.data.roomCode || '').toUpperCase().trim();
+    if (!code || !rooms.has(code)) return;
+    const room = rooms.get(code);
+    socket.emit('room-voice-snapshot', {
+      roomCode: code,
+      voiceStatuses: room.voiceStatuses ? Array.from(room.voiceStatuses.values()) : []
+    });
   });
 
   // Explicit Leave Room
@@ -1378,6 +1402,14 @@ function handleUserLeave(socket) {
   if (room.riskStates) {
     room.riskStates.delete(socket.id);
     if (leavingParticipantId) room.riskStates.delete(leavingParticipantId);
+  }
+  if (room.voiceStatuses) {
+    room.voiceStatuses.delete(socket.id);
+    if (leavingParticipantId) room.voiceStatuses.delete(leavingParticipantId);
+    io.to(roomCode).emit('room-voice-snapshot', {
+      roomCode,
+      voiceStatuses: Array.from(room.voiceStatuses.values())
+    });
   }
   if (leavingParticipantId && room.activeAnalysisTargetId === leavingParticipantId) {
     room.activeAnalysisTargetId = null;

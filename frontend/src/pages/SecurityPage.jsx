@@ -101,7 +101,7 @@ export default function SecurityPage() {
           <div className="flex flex-wrap items-center justify-center gap-2">
             {[
               'Face Detection', 'Facial Landmarks', 'PhysNet rPPG',
-              'Deepfake CNN', 'Head Rotation', 'Lip & A/V Sync',
+              'Deepfake CNN', 'Lip & A/V Sync',
               'Temporal Consistency', 'Overall Risk Review'
             ].map((step, i, arr) => (
               <React.Fragment key={step}>

@@ -47,7 +47,7 @@ export default function HowItWorksPage({ onNavigate }) {
     {
       step: '05',
       title: 'Temporal & Risk Decision Engine',
-      desc: 'Evaluates head pose and multi-frame temporal continuity while correlating all 7 detection modules into explainable screening levels (Low Risk, Medium Risk, High Risk, or Inconclusive).',
+      desc: 'Evaluates multi-frame temporal continuity while correlating the active detection modules into explainable screening levels (Low Risk, Medium Risk, High Risk, or Inconclusive).',
       icon: Sliders,
       badge: 'Active in Platform'
     },

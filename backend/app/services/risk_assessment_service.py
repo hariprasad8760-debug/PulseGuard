@@ -341,59 +341,9 @@ class RiskAssessmentService:
             )
             unavailable_obs.append(f"Deepfake CNN: {df_reason}")
 
-        # --- Module 5: Head Rotation Analysis ---
+        # --- Head Rotation Analysis removed (no longer evaluated) ---
         head_state = None
         extreme_turns = 0
-        if isinstance(head_in, dict) and head_in.get("head_movement_state"):
-            head_state = head_in["head_movement_state"]
-            extreme_turns = int(head_in.get("extreme_head_turn_frames", 0))
-        elif isinstance(temp_in, dict) and isinstance(temp_in.get("facial_behaviour"), dict) and temp_in["status"] == "success":
-            head_state = temp_in["facial_behaviour"].get("head_movement_state")
-
-        if head_state and head_state != "Insufficient Data":
-            if head_state == "Discontinuous Jump Detected":
-                mod_statuses["head_rotation"] = self._mod_item(
-                    "head_rotation", "Head Rotation Analysis", "Inconsistency", True,
-                    "Abrupt discontinuous head pose jump detected."
-                )
-                triggered.append({
-                    "category": "head_rotation_discontinuity",
-                    "event_name": "Abrupt Head Pose Jump",
-                    "source_module": "Head Rotation Analysis",
-                    "evidence": "Head pose changed abruptly without smooth intermediate frames",
-                    "reason": "Sudden head pose jump observed across consecutive frames.",
-                    "confidence": None,
-                    "confidence_calibrated": False,
-                    "force_severity": "medium",
-                })
-            elif extreme_turns >= 3 or (isinstance(head_in, dict) and float(head_in.get("extended_rotation_ms", 0.0)) >= EXTENDED_BEHAVIOUR_MS):
-                rot_ms = float(head_in.get("extended_rotation_ms", extreme_turns * 1500.0)) if isinstance(head_in, dict) else float(extreme_turns * 1500.0)
-                mod_statuses["head_rotation"] = self._mod_item(
-                    "head_rotation", "Head Rotation Analysis", "Attention", True,
-                    f"Extended or repeated head rotation ({extreme_turns} turned frame(s))."
-                )
-                triggered.append({
-                    "category": "extended_head_rotation",
-                    "event_name": "Extended Head Rotation",
-                    "source_module": "Head Rotation Analysis",
-                    "evidence": f"Extended head turn ({extreme_turns} frame(s), ~{rot_ms/1000.0:.1f}s)",
-                    "reason": "Head direction changed repeatedly or remained turned away.",
-                    "confidence": None,
-                    "confidence_calibrated": False,
-                    "measured_duration_ms": rot_ms,
-                })
-            else:
-                mod_statuses["head_rotation"] = self._mod_item(
-                    "head_rotation", "Head Rotation Analysis", "Normal", True,
-                    f"{head_state}."
-                )
-                normal_obs.append(f"Head Rotation: {head_state}.")
-        else:
-            mod_statuses["head_rotation"] = self._mod_item(
-                "head_rotation", "Head Rotation Analysis", "Insufficient Data", False,
-                "Insufficient consecutive head pose samples."
-            )
-            unavailable_obs.append("Head Rotation Analysis: Insufficient consecutive frames.")
 
         # --- Module 6: Lip Movement & Audio Synchronization ---
         if isinstance(lip_in, dict) and lip_in.get("status") == "success":
@@ -531,7 +481,7 @@ class RiskAssessmentService:
             event_history = list(state["event_history"])
 
             # Count analytical modules with usable signals (excluding face_detection baseline)
-            analytical_keys = ("facial_landmarks", "rppg", "deepfake_cnn", "head_rotation", "lip_audio_sync", "temporal_analysis")
+            analytical_keys = ("facial_landmarks", "rppg", "deepfake_cnn", "lip_audio_sync", "temporal_analysis")
             active_analytical = sum(1 for k in analytical_keys if mod_statuses[k]["available"])
 
             strong_escalated = [
@@ -765,11 +715,7 @@ class RiskAssessmentService:
             except (TypeError, ValueError):
                 pass
 
-        # 5. Head rotation behaviour
-        if head_state == "Discontinuous Jump Detected":
-            score += 18.0
-        elif extreme_turns > 0:
-            score += min(14.0, extreme_turns * 3.5)
+        # 5. Head rotation behaviour removed
 
         # 6. Temporal & behavioural / strong escalated events
         temp_status = mod_statuses.get("temporal_analysis", {}).get("status")

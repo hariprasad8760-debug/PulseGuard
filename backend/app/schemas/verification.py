@@ -20,8 +20,14 @@ class VoiceBaselineRequest(BaseModel):
 class VoiceBaselineResponse(BaseModel):
     status: str
     baseline_recorded: bool
+    candidate_name: Optional[str] = None
     active_speech_seconds: float = 0.0
     snr_db: float = 0.0
+    rms_level: float = 0.0
+    clipping_ratio: float = 0.0
+    clarity_score_pct: int = 0
+    clarity_label: str = "Checking"
+    sample_rate_hz: int = 16000
     estimated_pitch_hz: Optional[float] = None
     spectral_centroid_hz: Optional[float] = None
     embedding_dim: int = 0
@@ -41,10 +47,16 @@ class VoiceVerifyRequest(BaseModel):
 class VoiceVerifyResponse(BaseModel):
     status: str
     verified: Optional[bool] = None
+    voice_match_detected: Optional[bool] = None
+    match_label: str = "Listening"
     similarity_score: Optional[float] = None
+    similarity_pct: Optional[int] = None
+    candidate_name: Optional[str] = None
     active_speech_seconds: float = 0.0
     snr_db: float = 0.0
+    clarity_score_pct: int = 0
     estimated_pitch_hz: Optional[float] = None
+    baseline_pitch_hz: Optional[float] = None
     spectral_centroid_hz: Optional[float] = None
     should_alert: bool = False
     alert_type: Optional[str] = None

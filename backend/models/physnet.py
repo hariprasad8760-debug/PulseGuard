@@ -1,4 +1,4 @@
-"""PhysNet-style rPPG model + losses + HR-from-waveform.
+u"""PhysNet-style rPPG model + losses + HR-from-waveform.
 
 Input  : video clip (B, 3, T, H, W) in [0,1]
 Output : rPPG waveform (B, T)   -- spatial dims pooled away, temporal length kept
